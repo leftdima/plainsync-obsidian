@@ -1,0 +1,692 @@
+import { isValidSha256Hex, normalizeRelPath } from "./paths.ts";
+import { sha256Hex } from "./sha256.ts";
+import {
+	ACTIVE_URL_TTL_MS,
+	DEFAULT_CHANGES_LIMIT,
+	LOCAL_URL_PROBE_TIMEOUT_MS,
+	PROTOCOL_VERSION,
+	type ChangesResponse,
+	type RemoteEntry,
+	type ServerErrorBody,
+	type ServerInfo,
+} from "./types.ts";
+
+export interface HttpRequest {
+	url: string;
+	method?: string;
+	headers?: Record<string, string>;
+	body?: string | ArrayBuffer;
+	throw?: boolean;
+}
+
+export interface HttpResponse {
+	status: number;
+	headers: Record<string, string>;
+	text: string;
+	json: unknown;
+	arrayBuffer: ArrayBuffer;
+}
+
+export type HttpTransport = (req: HttpRequest) => Promise<HttpResponse>;
+
+export interface ClientTimers {
+	now: () => number;
+	setTimeout: (fn: () => void, ms: number) => number;
+	clearTimeout: (id: number) => void;
+}
+
+export interface PlainSyncClientConfig {
+	serverUrl: string;
+	localUrl: string;
+	token: string;
+	localProbeTimeoutMs?: number;
+	activeUrlTtlMs?: number;
+}
+
+export type ApiErrorKind =
+	| "config"
+	| "network"
+	| "timeout"
+	| "auth"
+	| "rate_limited"
+	| "protocol_mismatch"
+	| "vault_mismatch"
+	| "conflict"
+	| "not_found"
+	| "payload_too_large"
+	| "bad_request"
+	| "server";
+
+export class PlainSyncApiError extends Error {
+	readonly kind: ApiErrorKind;
+	readonly status?: number;
+	readonly code?: string;
+	readonly current?: RemoteEntry | null;
+	readonly conflictPath?: string;
+	readonly retryAfter?: number;
+
+	constructor(
+		kind: ApiErrorKind,
+		message: string,
+		details: {
+			status?: number;
+			code?: string;
+			current?: RemoteEntry | null;
+			conflictPath?: string;
+			retryAfter?: number;
+		} = {},
+	) {
+		super(message);
+		this.name = "PlainSyncApiError";
+		this.kind = kind;
+		this.status = details.status;
+		this.code = details.code;
+		this.current = details.current;
+		this.conflictPath = details.conflictPath;
+		this.retryAfter = details.retryAfter;
+	}
+}
+
+export function normalizeBaseUrl(raw: string): string {
+	return raw.trim().replace(/\/+$/, "");
+}
+
+function getHeaderCaseInsensitive(
+	headers: Record<string, string> | undefined,
+	name: string,
+): string | undefined {
+	if (!headers) {
+		return undefined;
+	}
+	const target = name.toLowerCase();
+	for (const [k, v] of Object.entries(headers)) {
+		if (k.toLowerCase() === target) {
+			return v;
+		}
+	}
+	return undefined;
+}
+
+function parseEtagHash(raw: string | undefined): string | null {
+	if (!raw) {
+		return null;
+	}
+	const trimmed = raw.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "").trim();
+	return isValidSha256Hex(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+function toServerErrorBody(obj: Record<string, unknown>): ServerErrorBody {
+	return {
+		error: typeof obj.error === "string" ? obj.error : undefined,
+		code: typeof obj.code === "string" ? obj.code : undefined,
+		current: obj.current === null
+			? null
+			: obj.current && typeof obj.current === "object" && !Array.isArray(obj.current)
+				? (obj.current as RemoteEntry)
+				: undefined,
+		conflict_path: typeof obj.conflict_path === "string" ? obj.conflict_path : undefined,
+	};
+}
+
+function parseErrorBody(resp: HttpResponse): ServerErrorBody {
+	try {
+		if (resp.json && typeof resp.json === "object" && !Array.isArray(resp.json)) {
+			return toServerErrorBody(resp.json as Record<string, unknown>);
+		}
+	} catch {
+		// Fall through to text parsing.
+	}
+	if (resp.text) {
+		try {
+			const parsed: unknown = JSON.parse(resp.text);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return toServerErrorBody(parsed as Record<string, unknown>);
+			}
+		} catch {
+			return { error: resp.text.slice(0, 200) };
+		}
+	}
+	return {};
+}
+
+function parseJsonBody(resp: HttpResponse): unknown {
+	try {
+		if (resp.json !== undefined) {
+			return resp.json;
+		}
+	} catch {
+		// Fall back to text.
+	}
+	try {
+		return JSON.parse(resp.text);
+	} catch {
+		throw new PlainSyncApiError("server", "Server returned invalid JSON.");
+	}
+}
+
+function normalizeRemoteEntry(raw: unknown): RemoteEntry {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new PlainSyncApiError("server", "Server returned malformed file metadata.");
+	}
+	const obj = raw as Record<string, unknown>;
+	if (
+		typeof obj.path !== "string" ||
+		typeof obj.seq !== "number" ||
+		typeof obj.deleted !== "boolean"
+	) {
+		throw new PlainSyncApiError("server", "Server returned incomplete file metadata.");
+	}
+	const hash = typeof obj.hash === "string" && isValidSha256Hex(obj.hash)
+		? obj.hash.toLowerCase()
+		: null;
+	return {
+		path: normalizeRelPath(obj.path),
+		seq: obj.seq,
+		hash: obj.deleted ? null : hash,
+		size: typeof obj.size === "number" ? obj.size : 0,
+		mtime_ns: typeof obj.mtime_ns === "number" ? obj.mtime_ns : 0,
+		deleted: obj.deleted,
+	};
+}
+
+function isGatewayError(status: number): boolean {
+	return status === 502 || status === 503 || status === 504;
+}
+
+export function verifyVaultIdentity(
+	info: ServerInfo,
+	expectedVaultUuid: string | null,
+): void {
+	if (expectedVaultUuid !== null && expectedVaultUuid !== info.vault_uuid) {
+		throw new PlainSyncApiError(
+			"vault_mismatch",
+			`Server returned a different vault UUID (${info.vault_uuid}) than previously synced (${expectedVaultUuid}). Sync stopped to protect your vault.`,
+		);
+	}
+}
+
+function defaultTimers(): ClientTimers {
+	return {
+		now: () => Date.now(),
+		setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+		clearTimeout: (id) => window.clearTimeout(id),
+	};
+}
+
+export class PlainSyncClient {
+	private readonly transport: HttpTransport;
+	private readonly timers: ClientTimers;
+	private serverUrl: string;
+	private localUrl: string;
+	private token: string;
+	private readonly localProbeTimeoutMs: number;
+	private readonly activeUrlTtlMs: number;
+
+	private activeUrl: string | null = null;
+	private activeUrlExpiresAt = 0;
+	private readonly pendingTimers = new Set<number>();
+
+	constructor(
+		config: PlainSyncClientConfig,
+		transport: HttpTransport,
+		timers?: ClientTimers,
+	) {
+		this.transport = transport;
+		this.timers = timers ?? defaultTimers();
+		this.serverUrl = normalizeBaseUrl(config.serverUrl);
+		this.localUrl = normalizeBaseUrl(config.localUrl);
+		this.token = config.token.trim();
+		this.localProbeTimeoutMs = config.localProbeTimeoutMs ?? LOCAL_URL_PROBE_TIMEOUT_MS;
+		this.activeUrlTtlMs = config.activeUrlTtlMs ?? ACTIVE_URL_TTL_MS;
+	}
+
+	updateConfig(config: Pick<PlainSyncClientConfig, "serverUrl" | "localUrl" | "token">): void {
+		const nextServer = normalizeBaseUrl(config.serverUrl);
+		const nextLocal = normalizeBaseUrl(config.localUrl);
+		const nextToken = config.token.trim();
+		if (nextServer !== this.serverUrl || nextLocal !== this.localUrl) {
+			this.resetActiveUrl();
+		}
+		this.serverUrl = nextServer;
+		this.localUrl = nextLocal;
+		this.token = nextToken;
+	}
+
+	hasCredentials(): boolean {
+		return Boolean((this.serverUrl || this.localUrl) && this.token);
+	}
+
+	getActiveUrl(): string | null {
+		return this.activeUrl ?? (this.serverUrl || this.localUrl || null);
+	}
+
+	resetActiveUrl(): void {
+		this.activeUrl = null;
+		this.activeUrlExpiresAt = 0;
+	}
+
+	cancelPending(): void {
+		for (const id of this.pendingTimers) {
+			this.timers.clearTimeout(id);
+		}
+		this.pendingTimers.clear();
+	}
+
+	async getInfo(): Promise<ServerInfo> {
+		const resp = await this.sendApiRequest("/api/v1/info", { method: "GET" }, true);
+		this.throwIfError(resp);
+		const raw = parseJsonBody(resp);
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+			throw new PlainSyncApiError("server", "Invalid /api/v1/info response.");
+		}
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.protocol_version !== "number") {
+			throw new PlainSyncApiError("server", "Missing protocol_version in server info.");
+		}
+		if (obj.protocol_version !== PROTOCOL_VERSION) {
+			throw new PlainSyncApiError(
+				"protocol_mismatch",
+				`Unsupported server protocol version ${obj.protocol_version}; this plugin requires version ${PROTOCOL_VERSION}.`,
+			);
+		}
+		if (
+			typeof obj.vault_id !== "string" ||
+			typeof obj.vault_uuid !== "string" ||
+			!obj.vault_uuid ||
+			typeof obj.device !== "string" ||
+			typeof obj.seq !== "number"
+		) {
+			throw new PlainSyncApiError("server", "Incomplete /api/v1/info payload.");
+		}
+		return {
+			protocol_version: obj.protocol_version,
+			server_version: typeof obj.server_version === "string" ? obj.server_version : "",
+			vault_id: obj.vault_id,
+			vault_uuid: obj.vault_uuid,
+			device: obj.device,
+			seq: obj.seq,
+			max_file_size_bytes:
+				typeof obj.max_file_size_bytes === "number" ? obj.max_file_size_bytes : 0,
+		};
+	}
+
+	async getChangesPage(since: number, limit = DEFAULT_CHANGES_LIMIT): Promise<ChangesResponse> {
+		const resp = await this.sendApiRequest(
+			`/api/v1/changes?since=${encodeURIComponent(String(since))}&limit=${encodeURIComponent(String(limit))}`,
+			{ method: "GET" },
+			false,
+		);
+		this.throwIfError(resp);
+		const raw = parseJsonBody(resp);
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+			throw new PlainSyncApiError("server", "Invalid /api/v1/changes response.");
+		}
+		const obj = raw as Record<string, unknown>;
+		if (
+			!Array.isArray(obj.entries) ||
+			typeof obj.next_seq !== "number" ||
+			typeof obj.has_more !== "boolean"
+		) {
+			throw new PlainSyncApiError("server", "Incomplete /api/v1/changes payload.");
+		}
+		return {
+			entries: obj.entries.map((entry) => normalizeRemoteEntry(entry)),
+			next_seq: obj.next_seq,
+			has_more: obj.has_more,
+		};
+	}
+
+	async getAllChanges(
+		since: number,
+		limit = DEFAULT_CHANGES_LIMIT,
+		shouldStop?: () => boolean,
+	): Promise<{ entries: Map<string, RemoteEntry>; nextSeq: number }> {
+		const merged = new Map<string, RemoteEntry>();
+		let cursor = since;
+
+		for (;;) {
+			if (shouldStop?.()) {
+				return { entries: merged, nextSeq: cursor };
+			}
+			const page = await this.getChangesPage(cursor, limit);
+			for (const entry of page.entries) {
+				const prev = merged.get(entry.path);
+				if (!prev || entry.seq >= prev.seq) {
+					merged.set(entry.path, entry);
+				}
+			}
+
+			if (page.has_more) {
+				if (page.next_seq <= cursor) {
+					throw new PlainSyncApiError(
+						"server",
+						"Server changes pagination cursor did not advance.",
+					);
+				}
+				cursor = page.next_seq;
+			} else {
+				cursor = Math.max(cursor, page.next_seq);
+				break;
+			}
+		}
+
+		return { entries: merged, nextSeq: cursor };
+	}
+
+	async downloadFile(nfcPath: string): Promise<{ data: ArrayBuffer; hash: string }> {
+		const path = normalizeRelPath(nfcPath);
+		const resp = await this.sendApiRequest(
+			`/api/v1/file?path=${encodeURIComponent(path)}`,
+			{ method: "GET" },
+			false,
+		);
+		this.throwIfError(resp);
+		const data = resp.arrayBuffer;
+		const actualHash = sha256Hex(data);
+		const etagHash = parseEtagHash(getHeaderCaseInsensitive(resp.headers, "etag"));
+		if (etagHash && etagHash !== actualHash) {
+			throw new PlainSyncApiError(
+				"server",
+				`Downloaded checksum mismatch for ${path}.`,
+			);
+		}
+		return { data, hash: actualHash };
+	}
+
+	async uploadFile(
+		nfcPath: string,
+		data: ArrayBuffer,
+		sha256: string,
+		ifMatch: string | null,
+	): Promise<RemoteEntry> {
+		const path = normalizeRelPath(nfcPath);
+		const resp = await this.sendApiRequest(
+			`/api/v1/file?path=${encodeURIComponent(path)}`,
+			{
+				method: "PUT",
+				headers: {
+					"Content-Type": "application/octet-stream",
+					"X-Content-SHA256": sha256.toLowerCase(),
+					"If-Match": ifMatch ? ifMatch.toLowerCase() : "none",
+				},
+				body: data,
+			},
+			false,
+		);
+		this.throwIfError(resp);
+		return normalizeRemoteEntry(parseJsonBody(resp));
+	}
+
+	async deleteFile(nfcPath: string, ifMatchHash: string): Promise<RemoteEntry | null> {
+		const path = normalizeRelPath(nfcPath);
+		const resp = await this.sendApiRequest(
+			`/api/v1/file?path=${encodeURIComponent(path)}`,
+			{
+				method: "DELETE",
+				headers: {
+					"If-Match": ifMatchHash.toLowerCase(),
+				},
+			},
+			false,
+		);
+		if (resp.status === 404) {
+			return null;
+		}
+		this.throwIfError(resp);
+		return normalizeRemoteEntry(parseJsonBody(resp));
+	}
+
+	private async sendApiRequest(
+		pathAndQuery: string,
+		init: { method: string; headers?: Record<string, string>; body?: ArrayBuffer },
+		directLocalRace: boolean,
+	): Promise<HttpResponse> {
+		if (!this.token) {
+			throw new PlainSyncApiError("config", "Access token is not configured.");
+		}
+		if (!this.serverUrl && !this.localUrl) {
+			throw new PlainSyncApiError("config", "Server URL is not configured.");
+		}
+
+		const headers: Record<string, string> = {
+			Authorization: `Bearer ${this.token}`,
+			...init.headers,
+		};
+
+		// Single URL configured: no fallback needed.
+		if (!this.localUrl || !this.serverUrl) {
+			const base = this.serverUrl || this.localUrl;
+			this.activeUrl = base;
+			return this.executeTransport({
+				url: `${base}${pathAndQuery}`,
+				method: init.method,
+				headers,
+				body: init.body,
+				throw: false,
+			});
+		}
+
+		const now = this.timers.now();
+		if (this.activeUrl && now < this.activeUrlExpiresAt) {
+			const chosen = this.activeUrl;
+			try {
+				const resp = await this.executeTransport({
+					url: `${chosen}${pathAndQuery}`,
+					method: init.method,
+					headers,
+					body: init.body,
+					throw: false,
+				});
+				if (chosen === this.localUrl && isGatewayError(resp.status)) {
+					this.cacheActiveUrl(this.serverUrl);
+					return this.executeTransport({
+						url: `${this.serverUrl}${pathAndQuery}`,
+						method: init.method,
+						headers,
+						body: init.body,
+						throw: false,
+					});
+				}
+				return resp;
+			} catch (err) {
+				if (chosen === this.localUrl && this.isFallbackTriggerError(err)) {
+					this.cacheActiveUrl(this.serverUrl);
+					return this.executeTransport({
+						url: `${this.serverUrl}${pathAndQuery}`,
+						method: init.method,
+						headers,
+						body: init.body,
+						throw: false,
+					});
+				}
+				throw err;
+			}
+		}
+
+		// Active URL cache expired or uninitialized: prefer Local URL with a short timeout.
+		if (directLocalRace) {
+			try {
+				const resp = await this.executeWithTimeout(
+					{
+						url: `${this.localUrl}${pathAndQuery}`,
+						method: init.method,
+						headers,
+						body: init.body,
+						throw: false,
+					},
+					this.localProbeTimeoutMs,
+				);
+				if (!isGatewayError(resp.status)) {
+					this.cacheActiveUrl(this.localUrl);
+					return resp;
+				}
+			} catch (err) {
+				if (!this.isFallbackTriggerError(err)) {
+					throw err;
+				}
+			}
+			this.cacheActiveUrl(this.serverUrl);
+			return this.executeTransport({
+				url: `${this.serverUrl}${pathAndQuery}`,
+				method: init.method,
+				headers,
+				body: init.body,
+				throw: false,
+			});
+		}
+
+		// For potentially large transfers, probe /healthz first so local timeout never aborts a file upload.
+		const localHealthy = await this.probeLocalHealth();
+		if (localHealthy) {
+			this.cacheActiveUrl(this.localUrl);
+			try {
+				const resp = await this.executeTransport({
+					url: `${this.localUrl}${pathAndQuery}`,
+					method: init.method,
+					headers,
+					body: init.body,
+					throw: false,
+				});
+				if (!isGatewayError(resp.status)) {
+					return resp;
+				}
+			} catch (err) {
+				if (!this.isFallbackTriggerError(err)) {
+					throw err;
+				}
+			}
+		}
+
+		this.cacheActiveUrl(this.serverUrl);
+		return this.executeTransport({
+			url: `${this.serverUrl}${pathAndQuery}`,
+			method: init.method,
+			headers,
+			body: init.body,
+			throw: false,
+		});
+	}
+
+	private async probeLocalHealth(): Promise<boolean> {
+		try {
+			const resp = await this.executeWithTimeout(
+				{
+					url: `${this.localUrl}/healthz`,
+					method: "GET",
+					throw: false,
+				},
+				this.localProbeTimeoutMs,
+			);
+			return resp.status === 200;
+		} catch {
+			return false;
+		}
+	}
+
+	private cacheActiveUrl(url: string): void {
+		this.activeUrl = url;
+		this.activeUrlExpiresAt = this.timers.now() + this.activeUrlTtlMs;
+	}
+
+	private isFallbackTriggerError(err: unknown): boolean {
+		return (
+			err instanceof PlainSyncApiError &&
+			(err.kind === "network" || err.kind === "timeout")
+		);
+	}
+
+	private async executeTransport(req: HttpRequest): Promise<HttpResponse> {
+		try {
+			return await this.transport(req);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new PlainSyncApiError("network", `Network error contacting server: ${msg}`);
+		}
+	}
+
+	private async executeWithTimeout(req: HttpRequest, timeoutMs: number): Promise<HttpResponse> {
+		let timerId: number | null = null;
+		const timeoutPromise = new Promise<never>((_resolve, reject) => {
+			timerId = this.timers.setTimeout(() => {
+				if (timerId !== null) {
+					this.pendingTimers.delete(timerId);
+				}
+				reject(new PlainSyncApiError("timeout", "Local URL timed out."));
+			}, timeoutMs);
+			this.pendingTimers.add(timerId);
+		});
+
+		try {
+			return await Promise.race([this.executeTransport(req), timeoutPromise]);
+		} finally {
+			if (timerId !== null) {
+				this.timers.clearTimeout(timerId);
+				this.pendingTimers.delete(timerId);
+			}
+		}
+	}
+
+	private throwIfError(resp: HttpResponse): void {
+		if (resp.status >= 200 && resp.status < 300) {
+			return;
+		}
+		const body = parseErrorBody(resp);
+		const msg = body.error || `HTTP ${resp.status}`;
+
+		if (resp.status === 401) {
+			throw new PlainSyncApiError("auth", `Authentication failed: ${msg}`, {
+				status: resp.status,
+				code: body.code ?? "unauthorized",
+			});
+		}
+		if (resp.status === 429) {
+			const retryRaw = getHeaderCaseInsensitive(resp.headers, "retry-after");
+			const retryAfter = retryRaw ? Number.parseInt(retryRaw, 10) : undefined;
+			throw new PlainSyncApiError("rate_limited", `Rate limited: ${msg}`, {
+				status: resp.status,
+				code: body.code ?? "rate_limited",
+				retryAfter: Number.isFinite(retryAfter) ? retryAfter : undefined,
+			});
+		}
+		if (resp.status === 404) {
+			throw new PlainSyncApiError("not_found", msg, {
+				status: resp.status,
+				code: body.code ?? "not_found",
+			});
+		}
+		if (resp.status === 409) {
+			let current: RemoteEntry | null | undefined;
+			if (body.current === null) {
+				current = null;
+			} else if (body.current && typeof body.current === "object") {
+				try {
+					current = normalizeRemoteEntry(body.current);
+				} catch {
+					current = undefined;
+				}
+			}
+			throw new PlainSyncApiError("conflict", msg, {
+				status: resp.status,
+				code: body.code ?? "conflict",
+				current,
+				conflictPath: body.conflict_path,
+			});
+		}
+		if (resp.status === 413) {
+			throw new PlainSyncApiError("payload_too_large", msg, {
+				status: resp.status,
+				code: body.code ?? "payload_too_large",
+			});
+		}
+		if (resp.status >= 400 && resp.status < 500) {
+			throw new PlainSyncApiError("bad_request", msg, {
+				status: resp.status,
+				code: body.code ?? "bad_request",
+			});
+		}
+		throw new PlainSyncApiError("server", `Server error (${resp.status}): ${msg}`, {
+			status: resp.status,
+			code: body.code ?? "server_error",
+		});
+	}
+}
