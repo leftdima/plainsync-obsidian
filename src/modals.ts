@@ -71,6 +71,7 @@ export interface InitialSyncModalOptions {
 	recoveredFromCorruption: boolean;
 	mergeSummary: SyncPlanSummary;
 	matchServerSummary: SyncPlanSummary;
+	dirCollisionWarnings?: string[];
 	onResolve: (mode: InitialSyncMode | null) => void;
 }
 
@@ -134,6 +135,17 @@ export class InitialSyncModal extends Modal {
 
 		updateView();
 
+		if (this.opts.dirCollisionWarnings && this.opts.dirCollisionWarnings.length > 0) {
+			contentEl.createDiv({
+				cls: "plainsync-modal-warning",
+				text: "Conflicting folder names on server will be skipped:",
+			});
+			const listEl = contentEl.createEl("ul", { cls: "plainsync-modal-list" });
+			for (const warning of this.opts.dirCollisionWarnings) {
+				listEl.createEl("li", { text: warning });
+			}
+		}
+
 		const actionsEl = contentEl.createDiv({ cls: "plainsync-modal-actions" });
 		const cancelBtn = actionsEl.createEl("button", { text: "Cancel" });
 		cancelBtn.addEventListener("click", () => {
@@ -192,6 +204,13 @@ export class InitialSyncModal extends Modal {
 		this.addSummaryRow(container, "Push to server", summary.push);
 		this.addSummaryRow(container, "Conflict copies", summary.conflicts);
 		this.addSummaryRow(container, "Move local files to trash", summary.deleteLocal);
+		if (summary.skippedDirCollisions > 0) {
+			this.addSummaryRow(
+				container,
+				"Skipped (folder case conflicts)",
+				summary.skippedDirCollisions,
+			);
+		}
 	}
 
 	private addSummaryRow(parent: HTMLElement, label: string, count: number): void {

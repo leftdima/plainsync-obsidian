@@ -7,7 +7,12 @@ import {
 	isHiddenPath,
 	normalizeRelPath,
 } from "./paths.ts";
-import { planSync, type SyncAction, type SyncPlan } from "./planner.ts";
+import {
+	formatDirCaseCollisionWarnings,
+	planSync,
+	type SyncAction,
+	type SyncPlan,
+} from "./planner.ts";
 import { sha256Hex } from "./sha256.ts";
 import { createEmptySyncState } from "./syncState.ts";
 import {
@@ -440,6 +445,12 @@ export class SyncEngine {
 				}
 			}
 
+			const collisionWarnings = formatDirCaseCollisionWarnings(plan.dirCaseCollisions);
+			for (const warning of collisionWarnings) {
+				console.warn("[PlainSync]", warning);
+				skippedErrors.push(warning);
+			}
+
 			this.debug(
 				"Sync plan:",
 				`matched=${plan.summary.matched}`,
@@ -448,6 +459,7 @@ export class SyncEngine {
 				`conflicts=${plan.summary.conflicts}`,
 				`deleteLocal=${plan.summary.deleteLocal}`,
 				`deleteRemote=${plan.summary.deleteRemote}`,
+				`skippedDirCollisions=${plan.summary.skippedDirCollisions}`,
 			);
 
 			// 6. Apply matched/pruned noops in memory first (persisted once before transfers).
@@ -492,6 +504,11 @@ export class SyncEngine {
 					remoteDeltaComplete = false;
 				}
 			}
+			for (const c of plan.dirCaseCollisions) {
+				if (changes.entries.has(c.path)) {
+					remoteDeltaComplete = false;
+				}
+			}
 
 			for (const action of plan.actions) {
 				if (shouldStop()) return;
@@ -526,6 +543,14 @@ export class SyncEngine {
 			if (isInitialSync && remoteDeltaComplete) {
 				this.recoveredFromCorruption = false;
 			}
+			if (
+				isInitialSync &&
+				!remoteDeltaComplete &&
+				Object.keys(this.state.base).length === 0 &&
+				this.state.lastSeq === 0
+			) {
+				this.awaitingUserAction = true;
+			}
 			if (stateDirty) {
 				await this.persistState();
 			}
@@ -545,10 +570,16 @@ export class SyncEngine {
 					skippedErrors,
 				});
 			} else if (skippedErrors.length > 0) {
+				const onlyDirCollisions =
+					plan.dirCaseCollisions.length > 0 &&
+					skippedErrors.length === collisionWarnings.length;
+				const detail = onlyDirCollisions
+					? `Skipped ${plan.dirCaseCollisions.length} ${plan.dirCaseCollisions.length === 1 ? "file" : "files"} due to folder case conflicts.`
+					: `Skipped ${skippedErrors.length} ${skippedErrors.length === 1 ? "file" : "files"} due to errors.`;
 				this.updateStatus({
 					kind: "error",
 					summary: `Error (${skippedErrors.length})`,
-					detail: `Skipped ${skippedErrors.length} ${skippedErrors.length === 1 ? "file" : "files"} due to errors.`,
+					detail,
 					lastSyncAt: nowMs,
 					activeUrl: this.client.getActiveUrl(),
 					vaultId: info.vault_id,
@@ -933,6 +964,7 @@ export class SyncEngine {
 				recoveredFromCorruption: this.recoveredFromCorruption,
 				mergeSummary: mergePlan.summary,
 				matchServerSummary: matchPlan.summary,
+				dirCollisionWarnings: formatDirCaseCollisionWarnings(mergePlan.dirCaseCollisions),
 				onResolve: (mode) => {
 					if (this.activeModal === modal) {
 						this.activeModal = null;

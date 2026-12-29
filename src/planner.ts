@@ -1,4 +1,4 @@
-import { buildConflictPath, normalizeRelPath } from "./paths.ts";
+import { ancestorDirs, buildConflictPath, normalizeRelPath } from "./paths.ts";
 import {
 	MASS_DELETE_MIN_FILES,
 	MASS_DELETE_THRESHOLD_PERCENT,
@@ -38,6 +38,12 @@ export interface SyncAction {
 	pruneBase?: boolean;
 }
 
+export interface DirCaseCollision {
+	path: string;
+	conflictDir: string;
+	conflictingDirs: string[];
+}
+
 export interface SyncPlanSummary {
 	matched: number;
 	pull: number;
@@ -46,11 +52,13 @@ export interface SyncPlanSummary {
 	deleteLocal: number;
 	deleteRemote: number;
 	noop: number;
+	skippedDirCollisions: number;
 }
 
 export interface SyncPlan {
 	actions: SyncAction[];
 	summary: SyncPlanSummary;
+	dirCaseCollisions: DirCaseCollision[];
 	remoteDeleteLocalCount: number;
 	massDeleteTriggered: boolean;
 }
@@ -120,6 +128,76 @@ function normalizeRemoteMap(
 	return out;
 }
 
+function findDirCaseCollisions(
+	effectiveLiveRemotePaths: readonly string[],
+): Map<string, string[]> {
+	const variantsByLower = new Map<string, Set<string>>();
+	for (const path of effectiveLiveRemotePaths) {
+		for (const dir of ancestorDirs(path)) {
+			const lower = dir.toLowerCase();
+			let set = variantsByLower.get(lower);
+			if (!set) {
+				set = new Set<string>();
+				variantsByLower.set(lower, set);
+			}
+			set.add(dir);
+		}
+	}
+
+	const collisions = new Map<string, string[]>();
+	for (const [lower, variants] of variantsByLower.entries()) {
+		if (variants.size > 1) {
+			collisions.set(lower, Array.from(variants).sort());
+		}
+	}
+	return collisions;
+}
+
+function matchDirCaseCollision(
+	path: string,
+	collidingDirMap: ReadonlyMap<string, string[]>,
+): DirCaseCollision | null {
+	if (collidingDirMap.size === 0) {
+		return null;
+	}
+	for (const dir of ancestorDirs(path)) {
+		const variants = collidingDirMap.get(dir.toLowerCase());
+		if (variants) {
+			return {
+				path,
+				conflictDir: dir,
+				conflictingDirs: variants,
+			};
+		}
+	}
+	return null;
+}
+
+export function formatDirCaseCollisionWarnings(
+	collisions: readonly DirCaseCollision[],
+): string[] {
+	if (collisions.length === 0) {
+		return [];
+	}
+	const grouped = new Map<string, { dirs: string[]; count: number }>();
+	for (const c of collisions) {
+		const key = c.conflictingDirs.join("\0");
+		const existing = grouped.get(key);
+		if (existing) {
+			existing.count++;
+		} else {
+			grouped.set(key, { dirs: c.conflictingDirs, count: 1 });
+		}
+	}
+	return Array.from(grouped.values())
+		.sort((a, b) => a.dirs[0].localeCompare(b.dirs[0]))
+		.map(({ dirs, count }) => {
+			const quoted = dirs.map((d) => `"${d}"`).join(" vs ");
+			const noun = count === 1 ? "file" : "files";
+			return `Folder case conflict: ${quoted} (${count} ${noun} skipped; merge duplicate folders on server)`;
+		});
+}
+
 /**
  * Pure 3-way sync planner (`local` / `base` / `remote`).
  * Emits actions ordered so `delete_local` and `edit_delete` conflicts execute before `pull`,
@@ -147,6 +225,30 @@ export function planSync(
 	const deviceName = options.deviceName ?? "device";
 	const now = options.now ?? new Date();
 
+	const effectiveLiveRemotePaths: string[] = [];
+	if (isInitialSync) {
+		for (const [p, r] of remote.entries()) {
+			if (!r.deleted && r.hash !== null) {
+				effectiveLiveRemotePaths.push(p);
+			}
+		}
+	} else {
+		const remoteAndBase = new Set<string>();
+		for (const p of base.keys()) remoteAndBase.add(p);
+		for (const p of remote.keys()) remoteAndBase.add(p);
+		for (const p of remoteAndBase) {
+			const r = remote.get(p);
+			if (r) {
+				if (!r.deleted && r.hash !== null) {
+					effectiveLiveRemotePaths.push(p);
+				}
+			} else if (base.has(p)) {
+				effectiveLiveRemotePaths.push(p);
+			}
+		}
+	}
+	const collidingDirMap = findDirCaseCollisions(effectiveLiveRemotePaths);
+
 	const allPaths = new Set<string>();
 	for (const p of local.keys()) allPaths.add(p);
 	for (const p of base.keys()) allPaths.add(p);
@@ -171,6 +273,7 @@ export function planSync(
 	const deleteRemoteActions: SyncAction[] = [];
 	const pushActions: SyncAction[] = [];
 	const noopActions: SyncAction[] = [];
+	const dirCaseCollisions: DirCaseCollision[] = [];
 
 	const summary: SyncPlanSummary = {
 		matched: 0,
@@ -180,6 +283,7 @@ export function planSync(
 		deleteLocal: 0,
 		deleteRemote: 0,
 		noop: 0,
+		skippedDirCollisions: 0,
 	};
 
 	const allocateConflictPath = (path: string): string => {
@@ -197,6 +301,18 @@ export function planSync(
 		const baseEntry = base.get(path) ?? null;
 		const baseHash = baseEntry?.hash.toLowerCase() ?? null;
 		const remoteEntry = remote.get(path) ?? null;
+		const liveRemoteHash = isInitialSync
+			? (remoteEntry && !remoteEntry.deleted ? remoteEntry.hash : null)
+			: (remoteEntry ? (remoteEntry.deleted ? null : remoteEntry.hash) : baseHash);
+
+		if (localHash !== null || baseHash !== null || liveRemoteHash !== null) {
+			const collision = matchDirCaseCollision(path, collidingDirMap);
+			if (collision) {
+				dirCaseCollisions.push(collision);
+				summary.skippedDirCollisions++;
+				continue;
+			}
+		}
 
 		if (isInitialSync) {
 			const remoteHash = remoteEntry && !remoteEntry.deleted ? remoteEntry.hash : null;
@@ -423,6 +539,7 @@ export function planSync(
 	return {
 		actions,
 		summary,
+		dirCaseCollisions,
 		remoteDeleteLocalCount,
 		massDeleteTriggered,
 	};

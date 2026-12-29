@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isMassDeleteTriggered, planSync } from "../src/planner.ts";
+import {
+	formatDirCaseCollisionWarnings,
+	isMassDeleteTriggered,
+	planSync,
+} from "../src/planner.ts";
 import type { BaseEntry, RemoteEntry } from "../src/types.ts";
 
 const h = (ch: string) => ch.repeat(64);
@@ -245,6 +249,7 @@ void describe("planSync initial connection modes", () => {
 			deleteLocal: 0,
 			deleteRemote: 0,
 			noop: 2, // same.md + tombstone.md
+			skippedDirCollisions: 0,
 		});
 		const mergeByPath = new Map(merge.actions.map((a) => [a.path, a]));
 		assert.equal(mergeByPath.get("same.md")?.type, "noop");
@@ -272,6 +277,7 @@ void describe("planSync initial connection modes", () => {
 			deleteLocal: 1, // only-local.md
 			deleteRemote: 0,
 			noop: 2,
+			skippedDirCollisions: 0,
 		});
 		const matchByPath = new Map(match.actions.map((a) => [a.path, a]));
 		assert.equal(matchByPath.get("only-local.md")?.type, "delete_local");
@@ -309,5 +315,150 @@ void describe("client-side mass-delete fuse", () => {
 		const plan = planSync(local, base, remote, { isInitialSync: false });
 		assert.equal(plan.remoteDeleteLocalCount, 20);
 		assert.equal(plan.massDeleteTriggered, true);
+	});
+});
+
+void describe("parent directory case collision protection", () => {
+	void it("skips colliding remote folders on initial sync while syncing unrelated files", () => {
+		const remote = new Map<string, RemoteEntry>([
+			["Документы/a.md", remoteLive("Документы/a.md", H1, 1)],
+			["документы/b.md", remoteLive("документы/b.md", H2, 2)],
+			["a/Юля/1.md", remoteLive("a/Юля/1.md", H1, 3)],
+			["a/юля/2.md", remoteLive("a/юля/2.md", H2, 4)],
+			["a/other/ok.md", remoteLive("a/other/ok.md", H3, 5)],
+			["notes/ok.md", remoteLive("notes/ok.md", H3, 6)],
+			["документы/old-tombstone.md", remoteDeleted("документы/old-tombstone.md", 7)],
+		]);
+
+		const plan = planSync(new Map(), {}, remote, {
+			isInitialSync: true,
+			initialMode: "merge",
+		});
+
+		assert.equal(plan.summary.pull, 2);
+		assert.equal(plan.summary.push, 0);
+		assert.equal(plan.summary.deleteRemote, 0);
+		assert.equal(plan.summary.deleteLocal, 0);
+		assert.equal(plan.summary.skippedDirCollisions, 4);
+
+		const pulled = plan.actions.filter((a) => a.type === "pull").map((a) => a.path);
+		assert.deepEqual(pulled, ["a/other/ok.md", "notes/ok.md"]);
+
+		const skippedPaths = plan.dirCaseCollisions.map((c) => c.path);
+		assert.deepEqual(skippedPaths, [
+			"a/Юля/1.md",
+			"a/юля/2.md",
+			"Документы/a.md",
+			"документы/b.md",
+		]);
+
+		const warnings = formatDirCaseCollisionWarnings(plan.dirCaseCollisions);
+		assert.equal(warnings.length, 2);
+		assert.ok(warnings.some((w) => w.includes('"Документы" vs "документы"') && w.includes("2 files skipped")));
+		assert.ok(warnings.some((w) => w.includes('"a/Юля" vs "a/юля"') && w.includes("2 files skipped")));
+	});
+
+	void it("prevents delete_remote + push storm when base has colliding folders merged on Windows NTFS", () => {
+		// Simulates Windows NTFS merging Документы/ and документы/ into one folder on disk.
+		const base: Record<string, BaseEntry> = {
+			"Документы/a.md": { hash: H1, seq: 1 },
+			"документы/b.md": { hash: H2, seq: 2 },
+			"notes/ok.md": { hash: H3, seq: 3 },
+		};
+		const remote = new Map<string, RemoteEntry>([
+			["notes/new.md", remoteLive("notes/new.md", H1, 4)],
+		]);
+
+		// Case 1: NTFS kept uppercase Документы/
+		const localUpper = new Map([
+			["Документы/a.md", { hash: H1 }],
+			["Документы/b.md", { hash: H2 }],
+			["notes/ok.md", { hash: H3 }],
+		]);
+		const planUpper = planSync(localUpper, base, remote, { isInitialSync: false });
+		assert.equal(planUpper.summary.deleteRemote, 0);
+		assert.equal(planUpper.summary.push, 0);
+		assert.equal(planUpper.summary.deleteLocal, 0);
+		assert.equal(planUpper.summary.pull, 1);
+		assert.equal(planUpper.summary.skippedDirCollisions, 3);
+		assert.equal(
+			planUpper.actions.find((a) => a.type === "pull")?.path,
+			"notes/new.md",
+		);
+
+		// Case 2: NTFS kept lowercase документы/
+		const localLower = new Map([
+			["документы/a.md", { hash: H1 }],
+			["документы/b.md", { hash: H2 }],
+			["notes/ok.md", { hash: H3 }],
+		]);
+		const planLower = planSync(localLower, base, remote, { isInitialSync: false });
+		assert.equal(planLower.summary.deleteRemote, 0);
+		assert.equal(planLower.summary.push, 0);
+		assert.equal(planLower.summary.deleteLocal, 0);
+		assert.equal(planLower.summary.pull, 1);
+		assert.equal(planLower.summary.skippedDirCollisions, 3);
+	});
+
+	void it("skips incoming colliding remote folder without touching synced base folder", () => {
+		const local = new Map([
+			["Документы/a.md", { hash: H1 }],
+			["notes/keep.md", { hash: H2 }],
+		]);
+		const base: Record<string, BaseEntry> = {
+			"Документы/a.md": { hash: H1, seq: 1 },
+			"notes/keep.md": { hash: H2, seq: 2 },
+		};
+		const remote = new Map<string, RemoteEntry>([
+			["документы/b.md", remoteLive("документы/b.md", H3, 3)],
+			["notes/added.md", remoteLive("notes/added.md", H3, 4)],
+		]);
+
+		const plan = planSync(local, base, remote, { isInitialSync: false });
+		assert.equal(plan.summary.deleteRemote, 0);
+		assert.equal(plan.summary.push, 0);
+		assert.equal(plan.summary.deleteLocal, 0);
+		assert.equal(plan.summary.pull, 1);
+		assert.equal(plan.summary.skippedDirCollisions, 2);
+		assert.deepEqual(
+			plan.actions.filter((a) => a.type === "pull").map((a) => a.path),
+			["notes/added.md"],
+		);
+	});
+
+	void it("preserves single-file and whole-folder case-only renames when no collision remains", () => {
+		// Server renames Notes/plan.md -> Notes/Plan.md and docs/ -> Docs/ (old files tombstoned).
+		const local = new Map([
+			["Notes/plan.md", { hash: H1 }],
+			["docs/x.md", { hash: H2 }],
+			["local-dir/y.md", { hash: H3 }],
+		]);
+		const base: Record<string, BaseEntry> = {
+			"Notes/plan.md": { hash: H1, seq: 1 },
+			"docs/x.md": { hash: H2, seq: 2 },
+			"Local-Dir/y.md": { hash: H3, seq: 3 },
+		};
+		const remote = new Map<string, RemoteEntry>([
+			["Notes/plan.md", remoteDeleted("Notes/plan.md", 4)],
+			["Notes/Plan.md", remoteLive("Notes/Plan.md", H1, 5)],
+			["docs/x.md", remoteDeleted("docs/x.md", 6)],
+			["Docs/x.md", remoteLive("Docs/x.md", H2, 7)],
+		]);
+
+		const plan = planSync(local, base, remote, { isInitialSync: false });
+		assert.equal(plan.summary.skippedDirCollisions, 0);
+		assert.equal(plan.dirCaseCollisions.length, 0);
+
+		const idxDelPlan = plan.actions.findIndex((a) => a.type === "delete_local" && a.path === "Notes/plan.md");
+		const idxPullPlan = plan.actions.findIndex((a) => a.type === "pull" && a.path === "Notes/Plan.md");
+		assert.ok(idxDelPlan >= 0 && idxPullPlan > idxDelPlan);
+
+		const idxDelDocs = plan.actions.findIndex((a) => a.type === "delete_local" && a.path === "docs/x.md");
+		const idxPullDocs = plan.actions.findIndex((a) => a.type === "pull" && a.path === "Docs/x.md");
+		assert.ok(idxDelDocs >= 0 && idxPullDocs > idxDelDocs);
+
+		const idxDelRemoteDir = plan.actions.findIndex((a) => a.type === "delete_remote" && a.path === "Local-Dir/y.md");
+		const idxPushDir = plan.actions.findIndex((a) => a.type === "push" && a.path === "local-dir/y.md");
+		assert.ok(idxDelRemoteDir >= 0 && idxPushDir > idxDelRemoteDir);
 	});
 });

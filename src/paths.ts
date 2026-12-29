@@ -38,6 +38,16 @@ export function parentDir(nfcPath: string): string | null {
 	return idx <= 0 ? null : nfcPath.slice(0, idx);
 }
 
+export function ancestorDirs(nfcPath: string): string[] {
+	const dirs: string[] = [];
+	for (let i = 0; i < nfcPath.length; i++) {
+		if (nfcPath[i] === "/") {
+			dirs.push(nfcPath.slice(0, i));
+		}
+	}
+	return dirs;
+}
+
 export function isValidSha256Hex(value: string): boolean {
 	return SHA256_HEX_RE.test(value);
 }
