@@ -68,6 +68,19 @@ export default class PlainSyncPlugin extends Plugin {
 
 		this.addSettingTab(new PlainSyncSettingTab(this.app, this));
 
+		this.registerDomEvent(window.document, "visibilitychange", () => {
+			this.syncEngine.handleVisibilityChange(window.document.hidden);
+		});
+		this.registerDomEvent(window, "pagehide", () => {
+			this.syncEngine.handleVisibilityChange(true);
+		});
+		this.registerDomEvent(window, "online", () => {
+			this.syncEngine.handleOnlineChange(true);
+		});
+		this.registerDomEvent(window, "offline", () => {
+			this.syncEngine.handleOnlineChange(false);
+		});
+
 		await this.syncEngine.init();
 
 		this.app.workspace.onLayoutReady(() => {
@@ -89,9 +102,7 @@ export default class PlainSyncPlugin extends Plugin {
 				),
 			);
 
-			if (this.client.hasCredentials()) {
-				void this.syncEngine.triggerSync({ manual: false });
-			}
+			this.syncEngine.start();
 		});
 	}
 

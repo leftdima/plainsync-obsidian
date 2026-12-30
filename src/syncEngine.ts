@@ -1,5 +1,10 @@
-import { type App, type Modal, Notice, TAbstractFile, TFile } from "obsidian";
-import { PlainSyncApiError, PlainSyncClient, verifyVaultIdentity } from "./client.ts";
+import { type App, type Modal, Notice, Platform, TAbstractFile, TFile } from "obsidian";
+import {
+	PlainSyncApiError,
+	PlainSyncClient,
+	isTransientNetworkError,
+	verifyVaultIdentity,
+} from "./client.ts";
 import { InitialSyncModal, MassDeleteModal } from "./modals.ts";
 import {
 	IgnoreMatcher,
@@ -14,10 +19,15 @@ import {
 	type SyncPlan,
 } from "./planner.ts";
 import { sha256Hex } from "./sha256.ts";
+import {
+	SyncLifecycleController,
+	checkUploadSizeLimit,
+	runAdaptiveTransfers,
+	runWithSilentRetry,
+} from "./syncControl.ts";
 import { createEmptySyncState } from "./syncState.ts";
 import {
 	LOCAL_DEBOUNCE_MS,
-	MIN_POLL_INTERVAL_SECONDS,
 	type InitialSyncMode,
 	type LocalFileEntry,
 	type PlainSyncSettings,
@@ -29,20 +39,11 @@ import { VaultFs } from "./vaultFs.ts";
 export interface TriggerSyncOptions {
 	manual?: boolean;
 	fullRescan?: boolean;
+	afterResume?: boolean;
 }
 
 function errorMessage(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
-}
-
-function formatBytes(bytes: number): string {
-	if (bytes >= 1024 * 1024) {
-		return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-	}
-	if (bytes >= 1024) {
-		return `${(bytes / 1024).toFixed(1)} KiB`;
-	}
-	return `${bytes} B`;
 }
 
 export class SyncEngine {
@@ -65,8 +66,11 @@ export class SyncEngine {
 	private hardBlockedReason: string | null = null;
 
 	private debounceTimer: number | null = null;
-	private pollTimer: number | null = null;
 	private activeModal: Modal | null = null;
+	private readonly lifecycle: SyncLifecycleController;
+	private readonly retryTimers = new Map<number, () => void>();
+	private persistPromise: Promise<void> | null = null;
+	private persistPending = false;
 
 	private status: SyncStatusInfo = {
 		kind: "idle",
@@ -94,6 +98,39 @@ export class SyncEngine {
 		this.vaultFs = vaultFs;
 		this.onStatusChange = onStatusChange;
 		this.ignoreMatcher = new IgnoreMatcher(this.vaultFs.configDir, settings.ignorePatterns);
+		this.lifecycle = new SyncLifecycleController(
+			{
+				canRun: () =>
+					!this.unloaded &&
+					!this.syncing &&
+					!this.awaitingUserAction &&
+					!this.hardBlockedReason &&
+					this.client.hasCredentials(),
+				getLastSeq: () => this.state.lastSeq,
+				waitChanges: (since, timeoutSecs) => this.client.waitChanges(since, timeoutSecs),
+				triggerSync: ({ afterResume }) => {
+					void this.triggerSync({ manual: false, afterResume });
+				},
+				onOffline: () => {
+					if (!this.hardBlockedReason) {
+						this.updateStatus({
+							kind: "offline",
+							summary: "Offline",
+							detail: "Network offline.",
+							activeUrl: this.client.getActiveUrl(),
+						});
+					}
+				},
+				onWaitFallback: (reason, err) => {
+					this.debug("Falling back from /wait to interval polling:", reason, err ?? "");
+				},
+			},
+			{
+				pollIntervalSeconds: settings.pollIntervalSeconds,
+				initialHidden: typeof window !== "undefined" ? window.document.hidden : false,
+				initialOnline: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
+			},
+		);
 	}
 
 	async init(): Promise<void> {
@@ -114,7 +151,16 @@ export class SyncEngine {
 					? "Ready."
 					: "Configure server URL and token in settings.",
 		});
-		this.restartPolling();
+	}
+
+	start(): void {
+		if (this.unloaded || !this.client.hasCredentials()) {
+			return;
+		}
+		if (this.lifecycle.isPaused()) {
+			return;
+		}
+		void this.triggerSync({ manual: false });
 	}
 
 	getStatus(): SyncStatusInfo {
@@ -135,30 +181,41 @@ export class SyncEngine {
 		});
 		this.awaitingUserAction = false;
 		this.hardBlockedReason = null;
-		this.restartPolling();
+		this.lifecycle.updatePollInterval(settings.pollIntervalSeconds);
+		if (this.stateLoaded) {
+			if (this.syncing && this.client.hasCredentials()) {
+				this.rerunRequested = true;
+			}
+			this.lifecycle.onSettingsUpdated();
+		}
 	}
 
-	restartPolling(): void {
-		if (this.pollTimer !== null) {
-			window.clearInterval(this.pollTimer);
-			this.pollTimer = null;
-		}
+	handleVisibilityChange(hidden: boolean): void {
 		if (this.unloaded) {
 			return;
 		}
-		const seconds = Math.max(
-			MIN_POLL_INTERVAL_SECONDS,
-			Math.floor(this.settings.pollIntervalSeconds || MIN_POLL_INTERVAL_SECONDS),
-		);
-		this.pollTimer = window.setInterval(() => {
-			if (this.unloaded || this.syncing || this.awaitingUserAction || this.hardBlockedReason) {
-				return;
-			}
-			if (!this.client.hasCredentials()) {
-				return;
-			}
-			void this.triggerSync({ manual: false });
-		}, seconds * 1000);
+		if (hidden && this.debounceTimer !== null) {
+			window.clearTimeout(this.debounceTimer);
+			this.debounceTimer = null;
+		}
+		if (hidden) {
+			this.cancelPendingRetryTimers();
+		}
+		this.lifecycle.setHidden(hidden);
+	}
+
+	handleOnlineChange(online: boolean): void {
+		if (this.unloaded) {
+			return;
+		}
+		if (!online && this.debounceTimer !== null) {
+			window.clearTimeout(this.debounceTimer);
+			this.debounceTimer = null;
+		}
+		if (!online) {
+			this.cancelPendingRetryTimers();
+		}
+		this.lifecycle.setOnline(online);
 	}
 
 	handleVaultEvent(file: TAbstractFile, oldPath?: string): void {
@@ -189,7 +246,12 @@ export class SyncEngine {
 	}
 
 	scheduleDebouncedSync(): void {
-		if (this.unloaded || this.awaitingUserAction || this.hardBlockedReason) {
+		if (
+			this.unloaded ||
+			this.awaitingUserAction ||
+			this.hardBlockedReason ||
+			this.lifecycle.isPaused()
+		) {
 			return;
 		}
 		if (this.debounceTimer !== null) {
@@ -197,7 +259,12 @@ export class SyncEngine {
 		}
 		this.debounceTimer = window.setTimeout(() => {
 			this.debounceTimer = null;
-			if (!this.unloaded && !this.awaitingUserAction && !this.hardBlockedReason) {
+			if (
+				!this.unloaded &&
+				!this.awaitingUserAction &&
+				!this.hardBlockedReason &&
+				!this.lifecycle.isPaused()
+			) {
 				void this.triggerSync({ manual: false });
 			}
 		}, LOCAL_DEBOUNCE_MS);
@@ -205,6 +272,9 @@ export class SyncEngine {
 
 	async triggerSync(opts: TriggerSyncOptions = {}): Promise<void> {
 		if (this.unloaded) {
+			return;
+		}
+		if (!opts.manual && this.lifecycle.isPaused()) {
 			return;
 		}
 		if (!this.stateLoaded) {
@@ -243,36 +313,46 @@ export class SyncEngine {
 		}
 
 		this.syncing = true;
+		this.lifecycle.onSyncStarted();
 		let nextManual = Boolean(opts.manual);
 		let nextFullRescan = Boolean(opts.fullRescan);
+		let nextAfterResume = Boolean(opts.afterResume);
 
 		try {
 			for (;;) {
 				this.rerunRequested = false;
 				this.rerunFullRescan = false;
 
-				await this.runSinglePass(nextManual, nextFullRescan);
+				await this.runSinglePassWithRetry(nextManual, nextFullRescan, nextAfterResume);
 
-				if (this.unloaded || !this.rerunRequested || this.awaitingUserAction || this.hardBlockedReason) {
+				if (
+					this.unloaded ||
+					!this.rerunRequested ||
+					this.awaitingUserAction ||
+					this.hardBlockedReason ||
+					this.lifecycle.isPaused()
+				) {
 					break;
 				}
 				nextManual = false;
 				nextFullRescan = this.rerunFullRescan;
+				nextAfterResume = false;
 			}
 		} finally {
 			this.syncing = false;
+			if (!this.unloaded) {
+				this.lifecycle.onSyncFinished();
+			}
 		}
 	}
 
 	dispose(): void {
 		this.unloaded = true;
+		this.lifecycle.dispose();
+		this.cancelPendingRetryTimers();
 		if (this.debounceTimer !== null) {
 			window.clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
-		}
-		if (this.pollTimer !== null) {
-			window.clearInterval(this.pollTimer);
-			this.pollTimer = null;
 		}
 		if (this.activeModal) {
 			this.activeModal.close();
@@ -282,24 +362,83 @@ export class SyncEngine {
 		this.vaultFs.echoGuard.clear();
 	}
 
-	private async runSinglePass(manual: boolean, fullRescan: boolean): Promise<void> {
+	private cancelPendingRetryTimers(): void {
+		for (const [id, cancel] of Array.from(this.retryTimers.entries())) {
+			window.clearTimeout(id);
+			this.retryTimers.delete(id);
+			cancel();
+		}
+	}
+
+	private async runSinglePassWithRetry(
+		manual: boolean,
+		fullRescan: boolean,
+		afterResume: boolean,
+	): Promise<void> {
+		const allowSilentRetry = !manual || afterResume;
+		let firstAttempt = true;
+
+		try {
+			if (allowSilentRetry) {
+				await runWithSilentRetry(
+					async () => {
+						const resetUrl = firstAttempt ? afterResume : true;
+						firstAttempt = false;
+						await this.runSinglePass(manual, fullRescan, resetUrl);
+					},
+					{
+						shouldRetry: isTransientNetworkError,
+						shouldCancel: () => this.unloaded || (!manual && this.lifecycle.isPaused()),
+						timers: {
+							setTimeout: (fn, ms) => {
+								const id = window.setTimeout(() => {
+									this.retryTimers.delete(id);
+									fn();
+								}, ms);
+								this.retryTimers.set(id, fn);
+								return id;
+							},
+							clearTimeout: (id) => {
+								window.clearTimeout(id);
+								this.retryTimers.delete(id);
+							},
+						},
+					},
+				);
+			} else {
+				await this.runSinglePass(manual, fullRescan, afterResume);
+			}
+		} catch (err) {
+			if (this.unloaded || (!manual && this.lifecycle.isPaused())) {
+				return;
+			}
+			this.handleSyncError(err, manual);
+		}
+	}
+
+	private async runSinglePass(
+		manual: boolean,
+		fullRescan: boolean,
+		resetUrlBeforeProbe: boolean,
+	): Promise<void> {
 		this.updateStatus({
 			kind: "syncing",
 			summary: "Syncing",
 			detail: fullRescan ? "Running full rescan..." : "Checking server...",
 		});
 
-		const shouldStop = () => this.unloaded;
+		const shouldStop = () => this.unloaded || (!manual && this.lifecycle.isPaused());
 		const skippedErrors: string[] = [];
 		const conflicts: string[] = [];
 		let stateDirty = false;
 
-		try {
-			if (fullRescan) {
-				this.client.resetActiveUrl();
-				this.state.hashCache = {};
-				stateDirty = true;
-			}
+		if (fullRescan || resetUrlBeforeProbe) {
+			this.client.resetActiveUrl();
+		}
+		if (fullRescan) {
+			this.state.hashCache = {};
+			stateDirty = true;
+		}
 
 			// 1. Verify server reachability, protocol_version, and vault_uuid.
 			const info = await this.client.getInfo();
@@ -497,7 +636,8 @@ export class SyncEngine {
 				}
 			}
 
-			// 7. Execute planned actions in strict order (`delete_local` / `edit_delete` -> `edit_edit` / `pull` -> `delete_remote` -> `push`).
+			// 7. Execute planned actions in strict order:
+			// `delete_local` / `edit_delete` -> `edit_edit` -> adaptive `pull` -> `delete_remote` -> adaptive `push`.
 			let remoteDeltaComplete = true;
 			for (const p of scan.unreadablePaths) {
 				if (changes.entries.has(p)) {
@@ -510,10 +650,7 @@ export class SyncEngine {
 				}
 			}
 
-			for (const action of plan.actions) {
-				if (shouldStop()) return;
-				if (action.type === "noop") continue;
-
+			const runOneAction = async (action: SyncAction): Promise<void> => {
 				const outcome = await this.executeAction(
 					action,
 					scan.files.get(action.path),
@@ -525,7 +662,7 @@ export class SyncEngine {
 				);
 
 				if (outcome.stateChanged) {
-					await this.persistState();
+					this.schedulePersistState();
 				}
 				if (outcome.remoteIncomplete) {
 					remoteDeltaComplete = false;
@@ -533,7 +670,52 @@ export class SyncEngine {
 				if (outcome.requestRerun) {
 					this.rerunRequested = true;
 				}
+			};
+
+			const deleteLocalAndEditDelete = plan.actions.filter(
+				(a) =>
+					a.type === "delete_local" ||
+					(a.type === "conflict" && a.conflictKind === "edit_delete"),
+			);
+			const editEditConflicts = plan.actions.filter(
+				(a) => a.type === "conflict" && a.conflictKind === "edit_edit",
+			);
+			const pullActions = plan.actions.filter((a) => a.type === "pull");
+			const deleteRemoteActions = plan.actions.filter((a) => a.type === "delete_remote");
+			const pushActions = plan.actions.filter((a) => a.type === "push");
+
+			try {
+				for (const action of deleteLocalAndEditDelete) {
+					if (shouldStop()) return;
+					await runOneAction(action);
+				}
+				for (const action of editEditConflicts) {
+					if (shouldStop()) return;
+					await runOneAction(action);
+				}
+				await runAdaptiveTransfers(
+					pullActions,
+					(action) => changes.entries.get(action.path)?.size ?? 0,
+					Platform.isMobile,
+					runOneAction,
+					shouldStop,
+				);
+				if (shouldStop()) return;
+				for (const action of deleteRemoteActions) {
+					if (shouldStop()) return;
+					await runOneAction(action);
+				}
+				await runAdaptiveTransfers(
+					pushActions,
+					(action) => scan.files.get(action.path)?.size ?? 0,
+					Platform.isMobile,
+					runOneAction,
+					shouldStop,
+				);
+			} finally {
+				await this.flushPersistState();
 			}
+			if (shouldStop()) return;
 
 			// 8. Advance lastSeq ONLY after the complete remote delta has been applied cleanly.
 			if (remoteDeltaComplete && changes.nextSeq > this.state.lastSeq) {
@@ -605,10 +787,6 @@ export class SyncEngine {
 					new Notice("Sync complete.");
 				}
 			}
-		} catch (err) {
-			if (shouldStop()) return;
-			this.handleSyncError(err, manual);
-		}
 	}
 
 	private async executeAction(
@@ -767,11 +945,25 @@ export class SyncEngine {
 					if (!localEntry) {
 						return { stateChanged: false, remoteIncomplete: false, requestRerun: false };
 					}
+					const preLimitErr = checkUploadSizeLimit(
+						action.path,
+						localEntry.size,
+						maxFileSizeBytes,
+					);
+					if (preLimitErr) {
+						console.warn(`[PlainSync] Skipping ${preLimitErr}`);
+						skippedErrors.push(preLimitErr);
+						return { stateChanged: false, remoteIncomplete: false, requestRerun: false };
+					}
 					const readRes = await this.vaultFs.readLocalFileForPush(localEntry);
-					if (maxFileSizeBytes > 0 && readRes.data.byteLength > maxFileSizeBytes) {
-						skippedErrors.push(
-							`${action.path}: exceeds server file size limit (${formatBytes(maxFileSizeBytes)})`,
-						);
+					const postLimitErr = checkUploadSizeLimit(
+						action.path,
+						readRes.data.byteLength,
+						maxFileSizeBytes,
+					);
+					if (postLimitErr) {
+						console.warn(`[PlainSync] Skipping ${postLimitErr}`);
+						skippedErrors.push(postLimitErr);
 						return { stateChanged: false, remoteIncomplete: false, requestRerun: false };
 					}
 
@@ -820,13 +1012,12 @@ export class SyncEngine {
 			}
 		} catch (err) {
 			if (
-				err instanceof PlainSyncApiError &&
-				(err.kind === "network" ||
-					err.kind === "timeout" ||
-					err.kind === "auth" ||
-					err.kind === "rate_limited" ||
-					err.kind === "protocol_mismatch" ||
-					err.kind === "vault_mismatch")
+				isTransientNetworkError(err) ||
+				(err instanceof PlainSyncApiError &&
+					(err.kind === "auth" ||
+						err.kind === "rate_limited" ||
+						err.kind === "protocol_mismatch" ||
+						err.kind === "vault_mismatch"))
 			) {
 				throw err;
 			}
@@ -898,17 +1089,18 @@ export class SyncEngine {
 	}
 
 	private handleSyncError(err: unknown, manual: boolean): void {
+		if (isTransientNetworkError(err)) {
+			const msg = errorMessage(err);
+			this.debug("Server offline:", msg);
+			this.updateStatus({
+				kind: "offline",
+				summary: "Offline",
+				detail: msg,
+				activeUrl: this.client.getActiveUrl(),
+			});
+			return;
+		}
 		if (err instanceof PlainSyncApiError) {
-			if (err.kind === "network" || err.kind === "timeout") {
-				this.debug("Server offline:", err.message);
-				this.updateStatus({
-					kind: "offline",
-					summary: "Offline",
-					detail: err.message,
-					activeUrl: this.client.getActiveUrl(),
-				});
-				return;
-			}
 			if (err.kind === "vault_mismatch" || err.kind === "protocol_mismatch") {
 				this.hardBlockedReason = err.message;
 				console.error("[PlainSync] Sync stopped:", err.message);
@@ -1001,6 +1193,30 @@ export class SyncEngine {
 			this.activeModal = modal;
 			modal.open();
 		});
+	}
+
+	private schedulePersistState(): void {
+		this.persistPending = true;
+		if (!this.persistPromise) {
+			this.persistPromise = this.drainPersistState();
+		}
+	}
+
+	private async flushPersistState(): Promise<void> {
+		if (this.persistPromise) {
+			await this.persistPromise;
+		}
+	}
+
+	private async drainPersistState(): Promise<void> {
+		try {
+			while (this.persistPending) {
+				this.persistPending = false;
+				await this.persistState();
+			}
+		} finally {
+			this.persistPromise = null;
+		}
 	}
 
 	private async persistState(): Promise<void> {

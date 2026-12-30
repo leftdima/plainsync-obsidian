@@ -1,4 +1,10 @@
-import { type App, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+	type App,
+	Notice,
+	PluginSettingTab,
+	Setting,
+	type SettingDefinitionItem,
+} from "obsidian";
 import { verifyVaultIdentity } from "./client.ts";
 import { ImportConfigModal } from "./modals.ts";
 import type PlainSyncPlugin from "./main.ts";
@@ -15,6 +21,212 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		return [
+			{
+				type: "group",
+				heading: "Connection",
+				items: [
+					{
+						name: "Import config",
+						desc: "Paste the single-line import URI generated on the server.",
+						render: (setting) => {
+							setting.addButton((button) =>
+								button
+									.setButtonText("Import config")
+									.setCta()
+									.onClick(() => this.openImportModal()),
+							);
+						},
+					},
+					{
+						name: "Server URL",
+						desc: "Primary server address, such as your public tunnel or HTTPS endpoint.",
+						control: {
+							type: "text",
+							key: "serverUrl",
+							placeholder: "https://sync.example.com",
+						},
+					},
+					{
+						name: "Local URL",
+						desc: "Optional LAN server address tried first with a short timeout before falling back to server URL.",
+						control: {
+							type: "text",
+							key: "localUrl",
+							placeholder: "http://192.168.1.10:8787",
+						},
+					},
+					{
+						name: "Access token",
+						desc: "Device bearer token created on the server.",
+						render: (setting) => {
+							setting.addText((text) => {
+								text.inputEl.type = "password";
+								text
+									.setPlaceholder("Enter access token")
+									.setValue(this.plugin.settings.token)
+									.onChange(async (value) => {
+										this.plugin.settings.token = value.trim();
+										await this.plugin.saveSettings();
+									});
+							});
+						},
+					},
+				],
+			},
+			{
+				type: "group",
+				heading: "Synchronization",
+				items: [
+					{
+						name: "Sync hidden files",
+						desc: "Include dotfiles outside the configuration folder, such as .gitignore.",
+						control: {
+							type: "toggle",
+							key: "syncHiddenFiles",
+						},
+					},
+					{
+						name: "Ignore patterns",
+						desc: "One glob pattern per line (for example **/*.bak or private/).",
+						control: {
+							type: "textarea",
+							key: "ignorePatterns",
+							placeholder: "**/*.bak\nprivate/",
+							rows: 4,
+						},
+					},
+					{
+						name: "Poll interval (seconds)",
+						desc: "How often to check the server for remote changes (minimum 2 seconds).",
+						control: {
+							type: "number",
+							key: "pollIntervalSeconds",
+							placeholder: String(DEFAULT_POLL_INTERVAL_SECONDS),
+							min: MIN_POLL_INTERVAL_SECONDS,
+							step: 1,
+							validate: (value) =>
+								Number.isFinite(value) && value >= MIN_POLL_INTERVAL_SECONDS
+									? undefined
+									: `Must be at least ${MIN_POLL_INTERVAL_SECONDS} seconds.`,
+						},
+					},
+					{
+						name: "Debug logging",
+						desc: "Write diagnostic sync messages to the developer console.",
+						control: {
+							type: "toggle",
+							key: "debugLogging",
+						},
+					},
+				],
+			},
+			{
+				type: "group",
+				heading: "Actions",
+				items: [
+					{
+						name: "Test connection",
+						desc: "Verify server reachability, protocol compatibility, and vault identity.",
+						render: (setting) => {
+							setting.addButton((button) =>
+								button
+									.setButtonText("Test connection")
+									.onClick(() => {
+										void this.handleTestConnection(button);
+									}),
+							);
+						},
+					},
+					{
+						name: "Full rescan",
+						desc: "Re-hash all local files and reconcile against the full server index.",
+						render: (setting) => {
+							setting.addButton((button) =>
+								button
+									.setButtonText("Full rescan")
+									.onClick(() => {
+										void this.plugin.syncEngine.triggerSync({
+											manual: true,
+											fullRescan: true,
+										});
+									}),
+							);
+						},
+					},
+				],
+			},
+		];
+	}
+
+	getControlValue(key: string): unknown {
+		switch (key) {
+			case "serverUrl":
+				return this.plugin.settings.serverUrl;
+			case "localUrl":
+				return this.plugin.settings.localUrl;
+			case "syncHiddenFiles":
+				return this.plugin.settings.syncHiddenFiles;
+			case "ignorePatterns":
+				return this.plugin.settings.ignorePatterns.join("\n");
+			case "pollIntervalSeconds":
+				return this.plugin.settings.pollIntervalSeconds;
+			case "debugLogging":
+				return this.plugin.settings.debugLogging;
+			default:
+				return undefined;
+		}
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		switch (key) {
+			case "serverUrl":
+				if (typeof value === "string") {
+					this.plugin.settings.serverUrl = value.trim().replace(/\/+$/, "");
+					await this.plugin.saveSettings();
+				}
+				break;
+			case "localUrl":
+				if (typeof value === "string") {
+					this.plugin.settings.localUrl = value.trim().replace(/\/+$/, "");
+					await this.plugin.saveSettings();
+				}
+				break;
+			case "syncHiddenFiles":
+				if (typeof value === "boolean") {
+					this.plugin.settings.syncHiddenFiles = value;
+					await this.plugin.saveSettings();
+				}
+				break;
+			case "ignorePatterns":
+				if (typeof value === "string") {
+					this.plugin.settings.ignorePatterns = value
+						.split(/\r?\n/)
+						.map((line) => line.trim())
+						.filter((line) => line.length > 0);
+					await this.plugin.saveSettings();
+				}
+				break;
+			case "pollIntervalSeconds":
+				if (typeof value === "number" && Number.isFinite(value)) {
+					const parsed = Math.floor(value);
+					if (parsed >= MIN_POLL_INTERVAL_SECONDS) {
+						this.plugin.settings.pollIntervalSeconds = parsed;
+						await this.plugin.saveSettings();
+					}
+				}
+				break;
+			case "debugLogging":
+				if (typeof value === "boolean") {
+					this.plugin.settings.debugLogging = value;
+					await this.plugin.saveSettings();
+				}
+				break;
+		}
+	}
+
+	// Fallback for Obsidian versions older than 1.13.0 (minAppVersion is 1.6.6).
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
@@ -28,20 +240,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 				button
 					.setButtonText("Import config")
 					.setCta()
-					.onClick(() => {
-						new ImportConfigModal(this.app, async (imported) => {
-							if (imported.serverUrl) {
-								this.plugin.settings.serverUrl = imported.serverUrl;
-							}
-							if (imported.localUrl) {
-								this.plugin.settings.localUrl = imported.localUrl;
-							}
-							this.plugin.settings.token = imported.token;
-							await this.plugin.saveSettings();
-							this.display();
-							new Notice(`Imported config for vault "${imported.vault}" (${imported.device}).`);
-						}).open();
-					}),
+					.onClick(() => this.openImportModal()),
 			);
 
 		new Setting(containerEl)
@@ -52,8 +251,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 					.setPlaceholder("https://sync.example.com")
 					.setValue(this.plugin.settings.serverUrl)
 					.onChange(async (value) => {
-						this.plugin.settings.serverUrl = value.trim().replace(/\/+$/, "");
-						await this.plugin.saveSettings();
+						await this.setControlValue("serverUrl", value);
 					}),
 			);
 
@@ -65,8 +263,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 					.setPlaceholder("http://192.168.1.10:8787")
 					.setValue(this.plugin.settings.localUrl)
 					.onChange(async (value) => {
-						this.plugin.settings.localUrl = value.trim().replace(/\/+$/, "");
-						await this.plugin.saveSettings();
+						await this.setControlValue("localUrl", value);
 					}),
 			);
 
@@ -93,8 +290,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 				toggle
 					.setValue(this.plugin.settings.syncHiddenFiles)
 					.onChange(async (value) => {
-						this.plugin.settings.syncHiddenFiles = value;
-						await this.plugin.saveSettings();
+						await this.setControlValue("syncHiddenFiles", value);
 					}),
 			);
 
@@ -107,11 +303,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 					.setPlaceholder("**/*.bak\nprivate/")
 					.setValue(this.plugin.settings.ignorePatterns.join("\n"))
 					.onChange(async (value) => {
-						this.plugin.settings.ignorePatterns = value
-							.split(/\r?\n/)
-							.map((line) => line.trim())
-							.filter((line) => line.length > 0);
-						await this.plugin.saveSettings();
+						await this.setControlValue("ignorePatterns", value);
 					});
 			});
 
@@ -125,8 +317,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						const parsed = Number.parseInt(value.trim(), 10);
 						if (Number.isFinite(parsed) && parsed >= MIN_POLL_INTERVAL_SECONDS) {
-							this.plugin.settings.pollIntervalSeconds = parsed;
-							await this.plugin.saveSettings();
+							await this.setControlValue("pollIntervalSeconds", parsed);
 						}
 					}),
 			);
@@ -138,8 +329,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 				toggle
 					.setValue(this.plugin.settings.debugLogging)
 					.onChange(async (value) => {
-						this.plugin.settings.debugLogging = value;
-						await this.plugin.saveSettings();
+						await this.setControlValue("debugLogging", value);
 					}),
 			);
 
@@ -166,6 +356,29 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 						void this.plugin.syncEngine.triggerSync({ manual: true, fullRescan: true });
 					}),
 			);
+	}
+
+	private openImportModal(): void {
+		new ImportConfigModal(this.app, async (imported) => {
+			if (imported.serverUrl) {
+				this.plugin.settings.serverUrl = imported.serverUrl;
+			}
+			if (imported.localUrl) {
+				this.plugin.settings.localUrl = imported.localUrl;
+			}
+			this.plugin.settings.token = imported.token;
+			await this.plugin.saveSettings();
+			this.refreshTab();
+			new Notice(`Imported config for vault "${imported.vault}" (${imported.device}).`);
+		}).open();
+	}
+
+	private refreshTab(): void {
+		if (typeof this.update === "function") {
+			this.update();
+		} else {
+			this.display();
+		}
 	}
 
 	private async handleTestConnection(button: { setDisabled: (disabled: boolean) => unknown }): Promise<void> {

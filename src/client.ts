@@ -3,6 +3,7 @@ import { sha256Hex } from "./sha256.ts";
 import {
 	ACTIVE_URL_TTL_MS,
 	DEFAULT_CHANGES_LIMIT,
+	DEFAULT_WAIT_TIMEOUT_SECS,
 	LOCAL_URL_PROBE_TIMEOUT_MS,
 	PROTOCOL_VERSION,
 	type ChangesResponse,
@@ -189,6 +190,24 @@ function normalizeRemoteEntry(raw: unknown): RemoteEntry {
 	};
 }
 
+export type WaitChangesResult =
+	| { kind: "changes"; response: ChangesResponse }
+	| { kind: "timeout" }
+	| { kind: "unsupported" };
+
+export function isTransientNetworkError(err: unknown): boolean {
+	if (!(err instanceof PlainSyncApiError)) {
+		return false;
+	}
+	if (err.kind === "network" || err.kind === "timeout") {
+		return true;
+	}
+	return (
+		err.kind === "server" &&
+		(err.status === 502 || err.status === 503 || err.status === 504)
+	);
+}
+
 function isGatewayError(status: number): boolean {
 	return status === 502 || status === 503 || status === 504;
 }
@@ -317,9 +336,36 @@ export class PlainSyncClient {
 			false,
 		);
 		this.throwIfError(resp);
+		return this.parseChangesPayload(resp, "/api/v1/changes");
+	}
+
+	async waitChanges(
+		since: number,
+		timeoutSecs = DEFAULT_WAIT_TIMEOUT_SECS,
+		limit = DEFAULT_CHANGES_LIMIT,
+	): Promise<WaitChangesResult> {
+		const resp = await this.sendApiRequest(
+			`/api/v1/wait?since=${encodeURIComponent(String(since))}&timeout=${encodeURIComponent(String(timeoutSecs))}&limit=${encodeURIComponent(String(limit))}`,
+			{ method: "GET" },
+			false,
+		);
+		if (resp.status === 204) {
+			return { kind: "timeout" };
+		}
+		if (resp.status === 404) {
+			return { kind: "unsupported" };
+		}
+		this.throwIfError(resp);
+		return {
+			kind: "changes",
+			response: this.parseChangesPayload(resp, "/api/v1/wait"),
+		};
+	}
+
+	private parseChangesPayload(resp: HttpResponse, endpoint: string): ChangesResponse {
 		const raw = parseJsonBody(resp);
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-			throw new PlainSyncApiError("server", "Invalid /api/v1/changes response.");
+			throw new PlainSyncApiError("server", `Invalid ${endpoint} response.`);
 		}
 		const obj = raw as Record<string, unknown>;
 		if (
@@ -327,7 +373,7 @@ export class PlainSyncClient {
 			typeof obj.next_seq !== "number" ||
 			typeof obj.has_more !== "boolean"
 		) {
-			throw new PlainSyncApiError("server", "Incomplete /api/v1/changes payload.");
+			throw new PlainSyncApiError("server", `Incomplete ${endpoint} payload.`);
 		}
 		return {
 			entries: obj.entries.map((entry) => normalizeRemoteEntry(entry)),
