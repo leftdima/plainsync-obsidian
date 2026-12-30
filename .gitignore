@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output (published as GitHub Release assets, not tracked in git)
+main.js
+*.js.map
+
+# Local Obsidian plugin settings (contains server URL and device token)
+data.json
+
+# OS / editors / logs
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.tmp
+*~
+.#*

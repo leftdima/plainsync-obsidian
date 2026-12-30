@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Validate tag and manifest version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Tag '$tag' must be X.Y.Z without a 'v' prefix (required by Obsidian/BRAT)." >&2
+            exit 1
+          fi
+          manifest_version=$(node -p 'JSON.parse(require("fs").readFileSync("manifest.json", "utf8")).version')
+          if [ "$manifest_version" != "$tag" ]; then
+            echo "ERROR: manifest.json version ('$manifest_version') does not match tag ('$tag')." >&2
+            exit 1
+          fi
+          if [[ "$tag" != *-* ]]; then
+            node -e '
+              const versions = JSON.parse(require("fs").readFileSync("versions.json", "utf8"));
+              if (!Object.prototype.hasOwnProperty.call(versions, process.argv[1])) {
+                console.error("ERROR: versions.json is missing entry for " + process.argv[1]);
+                process.exit(1);
+              }
+            ' "$tag"
+          fi
+
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          case "${GITHUB_REF_NAME}" in
+            *-*) extra_args+=(--prerelease) ;;
+          esac
+          gh release create "${GITHUB_REF_NAME}" \
+            main.js manifest.json styles.css \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${extra_args[@]}"
