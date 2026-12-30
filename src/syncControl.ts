@@ -304,9 +304,15 @@ export class SyncLifecycleController {
 		this.stopPolling();
 	}
 
-	onSyncFinished(): void {
+	onSyncFinished(retryLater = false): void {
 		if (this.isPaused() || this.resumeTimer !== null) {
 			return;
+		}
+		if (retryLater) {
+			this.waitFallbackUntil = Math.max(
+				this.waitFallbackUntil,
+				this.timers.now() + this.errorFallbackMs,
+			);
 		}
 		this.ensureActivity();
 	}

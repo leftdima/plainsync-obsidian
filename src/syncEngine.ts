@@ -1,9 +1,8 @@
-import { type App, type Modal, Notice, Platform, TAbstractFile, TFile } from "obsidian";
+import { type App, type Modal, Notice, Platform, TAbstractFile } from "obsidian";
 import {
 	PlainSyncApiError,
 	PlainSyncClient,
 	isTransientNetworkError,
-	verifyVaultIdentity,
 } from "./client.ts";
 import { InitialSyncModal, MassDeleteModal } from "./modals.ts";
 import {
@@ -14,6 +13,7 @@ import {
 } from "./paths.ts";
 import {
 	formatDirCaseCollisionWarnings,
+	isMassDeleteTriggered,
 	planSync,
 	type SyncAction,
 	type SyncPlan,
@@ -62,6 +62,8 @@ export class SyncEngine {
 	private syncing = false;
 	private rerunRequested = false;
 	private rerunFullRescan = false;
+	private retryLater = false;
+	private configRevision = 0;
 	private awaitingUserAction = false;
 	private hardBlockedReason: string | null = null;
 
@@ -71,6 +73,7 @@ export class SyncEngine {
 	private readonly retryTimers = new Map<number, () => void>();
 	private persistPromise: Promise<void> | null = null;
 	private persistPending = false;
+	private persistFailed = false;
 
 	private status: SyncStatusInfo = {
 		kind: "idle",
@@ -93,7 +96,7 @@ export class SyncEngine {
 		onStatusChange: (status: SyncStatusInfo) => void,
 	) {
 		this.app = app;
-		this.settings = settings;
+		this.settings = { ...settings };
 		this.client = client;
 		this.vaultFs = vaultFs;
 		this.onStatusChange = onStatusChange;
@@ -134,8 +137,9 @@ export class SyncEngine {
 	}
 
 	async init(): Promise<void> {
+		if (this.stateLoaded || this.unloaded) return;
 		const loaded = await this.vaultFs.loadSyncState();
-		if (this.unloaded) {
+		if (this.stateLoaded || this.unloaded) {
 			return;
 		}
 		this.state = loaded.state;
@@ -172,7 +176,14 @@ export class SyncEngine {
 	}
 
 	updateSettings(settings: PlainSyncSettings): void {
-		this.settings = settings;
+		const rescan =
+			settings.syncHiddenFiles !== this.settings.syncHiddenFiles ||
+			JSON.stringify(settings.ignorePatterns) !== JSON.stringify(this.settings.ignorePatterns);
+		this.configRevision++;
+		this.cancelPendingRetryTimers();
+		this.activeModal?.close();
+		this.rerunFullRescan ||= rescan;
+		this.settings = { ...settings };
 		this.ignoreMatcher = new IgnoreMatcher(this.vaultFs.configDir, settings.ignorePatterns);
 		this.client.updateConfig({
 			serverUrl: settings.serverUrl,
@@ -199,7 +210,9 @@ export class SyncEngine {
 			this.debounceTimer = null;
 		}
 		if (hidden) {
+			this.activeModal?.close();
 			this.cancelPendingRetryTimers();
+			if (!this.syncing) this.client.cancelPending();
 		}
 		this.lifecycle.setHidden(hidden);
 	}
@@ -213,7 +226,9 @@ export class SyncEngine {
 			this.debounceTimer = null;
 		}
 		if (!online) {
+			this.activeModal?.close();
 			this.cancelPendingRetryTimers();
+			if (!this.syncing) this.client.cancelPending();
 		}
 		this.lifecycle.setOnline(online);
 	}
@@ -232,11 +247,7 @@ export class SyncEngine {
 			if (!this.settings.syncHiddenFiles && isHiddenPath(nfc)) {
 				continue;
 			}
-			const size = file instanceof TFile && rawPath === file.path ? file.stat.size : undefined;
-			if (this.vaultFs.echoGuard.shouldSuppress(nfc, size)) {
-				this.debug("Suppressed echo event for", nfc);
-				continue;
-			}
+			delete this.state.hashCache[nfc];
 			relevant = true;
 		}
 		if (!relevant) {
@@ -278,10 +289,13 @@ export class SyncEngine {
 			return;
 		}
 		if (!this.stateLoaded) {
-			await this.init();
-			if (this.unloaded) {
+			try {
+				await this.init();
+			} catch {
+				this.handleSyncError(new Error("Could not read the sync state."), Boolean(opts.manual));
 				return;
 			}
+			if (this.unloaded) return;
 		}
 
 		if (opts.manual) {
@@ -315,13 +329,14 @@ export class SyncEngine {
 		this.syncing = true;
 		this.lifecycle.onSyncStarted();
 		let nextManual = Boolean(opts.manual);
-		let nextFullRescan = Boolean(opts.fullRescan);
+		let nextFullRescan = Boolean(opts.fullRescan) || this.rerunFullRescan;
 		let nextAfterResume = Boolean(opts.afterResume);
 
 		try {
 			for (;;) {
 				this.rerunRequested = false;
 				this.rerunFullRescan = false;
+				this.retryLater = false;
 
 				await this.runSinglePassWithRetry(nextManual, nextFullRescan, nextAfterResume);
 
@@ -341,7 +356,7 @@ export class SyncEngine {
 		} finally {
 			this.syncing = false;
 			if (!this.unloaded) {
-				this.lifecycle.onSyncFinished();
+				this.lifecycle.onSyncFinished(this.retryLater);
 			}
 		}
 	}
@@ -359,7 +374,6 @@ export class SyncEngine {
 			this.activeModal = null;
 		}
 		this.client.cancelPending();
-		this.vaultFs.echoGuard.clear();
 	}
 
 	private cancelPendingRetryTimers(): void {
@@ -376,6 +390,7 @@ export class SyncEngine {
 		afterResume: boolean,
 	): Promise<void> {
 		const allowSilentRetry = !manual || afterResume;
+		const revision = this.configRevision;
 		let firstAttempt = true;
 
 		try {
@@ -388,7 +403,7 @@ export class SyncEngine {
 					},
 					{
 						shouldRetry: isTransientNetworkError,
-						shouldCancel: () => this.unloaded || (!manual && this.lifecycle.isPaused()),
+						shouldCancel: () => this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused()),
 						timers: {
 							setTimeout: (fn, ms) => {
 								const id = window.setTimeout(() => {
@@ -409,9 +424,10 @@ export class SyncEngine {
 				await this.runSinglePass(manual, fullRescan, afterResume);
 			}
 		} catch (err) {
-			if (this.unloaded || (!manual && this.lifecycle.isPaused())) {
+			if (this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused())) {
 				return;
 			}
+			this.retryLater = true;
 			this.handleSyncError(err, manual);
 		}
 	}
@@ -427,24 +443,23 @@ export class SyncEngine {
 			detail: fullRescan ? "Running full rescan..." : "Checking server...",
 		});
 
-		const shouldStop = () => this.unloaded || (!manual && this.lifecycle.isPaused());
+		const revision = this.configRevision;
+		const shouldStop = () => this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused());
 		const skippedErrors: string[] = [];
 		const conflicts: string[] = [];
-		let stateDirty = false;
+		let stateDirty = this.persistFailed;
 
 		if (fullRescan || resetUrlBeforeProbe) {
 			this.client.resetActiveUrl();
 		}
 		if (fullRescan) {
-			this.state.hashCache = {};
+			this.state.hashCache = createEmptySyncState().hashCache;
 			stateDirty = true;
 		}
 
 			// 1. Verify server reachability, protocol_version, and vault_uuid.
-			const info = await this.client.getInfo();
+			const info = await this.client.getInfo(this.state.vaultUuid);
 			if (shouldStop()) return;
-
-			verifyVaultIdentity(info, this.state.vaultUuid);
 
 			if (this.state.vaultUuid === null) {
 				this.state.vaultUuid = info.vault_uuid;
@@ -462,7 +477,8 @@ export class SyncEngine {
 			this.hardBlockedReason = null;
 
 			// 2. Fetch paginated remote delta (or full manifest for initial sync / full rescan).
-			const isInitialSync = this.state.lastSeq === 0 && Object.keys(this.state.base).length === 0;
+			const isInitialSync = this.state.initialSyncPending === true ||
+				(this.state.lastSeq === 0 && Object.keys(this.state.base).length === 0);
 			const since = (isInitialSync || fullRescan) ? 0 : this.state.lastSeq;
 			const changes = await this.client.getAllChanges(since, undefined, shouldStop);
 			if (shouldStop()) return;
@@ -478,6 +494,9 @@ export class SyncEngine {
 			}
 
 			// 3. Scan local files (reusing hashCache unless mtime or size changed).
+			const base = new Map(Object.entries(this.state.base).filter(([path]) =>
+				!this.ignoreMatcher.isIgnored(path) && (this.settings.syncHiddenFiles || !isHiddenPath(path)),
+			));
 			const scan = await this.vaultFs.scanLocalFiles(
 				this.ignoreMatcher,
 				this.settings.syncHiddenFiles,
@@ -498,7 +517,7 @@ export class SyncEngine {
 			// 4. Plan sync (with initial confirmation modal if connecting to a non-empty local vault).
 			if (isInitialSync) {
 				if (scan.files.size === 0) {
-					plan = planSync(scan.files, this.state.base, changes.entries, {
+					plan = planSync(scan.files, base, changes.entries, {
 						isInitialSync: true,
 						initialMode: "merge",
 						deviceName,
@@ -506,14 +525,14 @@ export class SyncEngine {
 						unreadablePaths: scan.unreadablePaths,
 					});
 				} else {
-					const mergePlan = planSync(scan.files, this.state.base, changes.entries, {
+					const mergePlan = planSync(scan.files, base, changes.entries, {
 						isInitialSync: true,
 						initialMode: "merge",
 						deviceName,
 						now,
 						unreadablePaths: scan.unreadablePaths,
 					});
-					const matchPlan = planSync(scan.files, this.state.base, changes.entries, {
+					const matchPlan = planSync(scan.files, base, changes.entries, {
 						isInitialSync: true,
 						initialMode: "match_server",
 						deviceName,
@@ -545,9 +564,13 @@ export class SyncEngine {
 						return;
 					}
 					plan = chosenMode === "merge" ? mergePlan : matchPlan;
+					if (chosenMode === "match_server" && !this.state.initialSyncPending) {
+						this.state.initialSyncPending = true;
+						stateDirty = true;
+					}
 				}
 			} else {
-				plan = planSync(scan.files, this.state.base, changes.entries, {
+				plan = planSync(scan.files, base, changes.entries, {
 					isInitialSync: false,
 					deviceName,
 					now,
@@ -555,15 +578,20 @@ export class SyncEngine {
 				});
 			}
 
-			// 5. Client-side mass-delete fuse check.
-			if (plan.massDeleteTriggered) {
-				const samplePaths = plan.actions
-					.filter((a) => a.type === "delete_local" || (a.type === "conflict" && a.conflictKind === "edit_delete"))
-					.map((a) => a.path);
+			// 5. Confirm bulk deletions in either direction.
+			const deletions = [
+				{ destination: "local vault", triggered: plan.massDeleteTriggered, total: scan.files.size,
+					actions: plan.actions.filter((a) => a.type === "delete_local" ||
+						(a.type === "conflict" && a.conflictKind === "edit_delete")) },
+				{ destination: "server vault", triggered: isMassDeleteTriggered(base.size, plan.summary.deleteRemote),
+					total: base.size, actions: plan.actions.filter((a) => a.type === "delete_remote") },
+			];
+			for (const { destination, triggered, total, actions } of deletions) {
+				if (!triggered) continue;
 				const allowed = await this.askMassDeleteConfirmation(
-					plan.remoteDeleteLocalCount,
-					scan.files.size,
-					samplePaths,
+					destination,
+					total,
+					actions.map((a) => a.path),
 				);
 				if (shouldStop()) return;
 				if (!allowed) {
@@ -574,7 +602,7 @@ export class SyncEngine {
 					this.updateStatus({
 						kind: "error",
 						summary: "Error",
-						detail: `Mass deletion paused (${plan.remoteDeleteLocalCount} files). Run Sync now to review again.`,
+						detail: `Mass deletion paused (${actions.length} files). Run Sync now to review again.`,
 						activeUrl: this.client.getActiveUrl(),
 						vaultId: info.vault_id,
 						deviceName,
@@ -586,7 +614,7 @@ export class SyncEngine {
 
 			const collisionWarnings = formatDirCaseCollisionWarnings(plan.dirCaseCollisions);
 			for (const warning of collisionWarnings) {
-				console.warn("[PlainSync]", warning);
+				this.debug(warning);
 				skippedErrors.push(warning);
 			}
 
@@ -605,11 +633,12 @@ export class SyncEngine {
 			for (const action of plan.actions) {
 				if (action.type !== "noop") continue;
 				if (action.matched && action.remoteHash) {
-					this.state.base[action.path] = {
-						hash: action.remoteHash,
-						seq: action.remoteSeq ?? changes.nextSeq,
-					};
-					stateDirty = true;
+					const seq = action.remoteSeq ?? changes.nextSeq;
+					const previous = this.state.base[action.path];
+					if (previous?.hash !== action.remoteHash || previous.seq !== seq) {
+						this.state.base[action.path] = { hash: action.remoteHash, seq };
+						stateDirty = true;
+					}
 				} else if (action.pruneBase && this.state.base[action.path]) {
 					delete this.state.base[action.path];
 					stateDirty = true;
@@ -651,6 +680,7 @@ export class SyncEngine {
 			}
 
 			const runOneAction = async (action: SyncAction): Promise<void> => {
+				if (shouldStop()) return;
 				const outcome = await this.executeAction(
 					action,
 					scan.files.get(action.path),
@@ -659,6 +689,7 @@ export class SyncEngine {
 					existingPathsLower,
 					conflicts,
 					skippedErrors,
+					shouldStop,
 				);
 
 				if (outcome.stateChanged) {
@@ -668,7 +699,9 @@ export class SyncEngine {
 					remoteDeltaComplete = false;
 				}
 				if (outcome.requestRerun) {
-					this.rerunRequested = true;
+					delete this.state.hashCache[action.path];
+					skippedErrors.push(`${action.path}: File changed or is busy. Sync will retry.`);
+					this.retryLater = true;
 				}
 			};
 
@@ -717,10 +750,23 @@ export class SyncEngine {
 			}
 			if (shouldStop()) return;
 
+			this.retryLater ||= !remoteDeltaComplete || skippedErrors.length > 0;
+
+			if (remoteDeltaComplete && this.state.initialSyncPending) {
+				delete this.state.initialSyncPending;
+				stateDirty = true;
+			}
+
 			// 8. Advance lastSeq ONLY after the complete remote delta has been applied cleanly.
 			if (remoteDeltaComplete && changes.nextSeq > this.state.lastSeq) {
+				const previousSeq = this.state.lastSeq;
 				this.state.lastSeq = changes.nextSeq;
-				stateDirty = true;
+				try {
+					await this.persistState();
+				} catch (err) {
+					this.state.lastSeq = previousSeq;
+					throw err;
+				}
 			}
 			if (isInitialSync && remoteDeltaComplete) {
 				this.recoveredFromCorruption = false;
@@ -728,8 +774,8 @@ export class SyncEngine {
 			if (
 				isInitialSync &&
 				!remoteDeltaComplete &&
-				Object.keys(this.state.base).length === 0 &&
-				this.state.lastSeq === 0
+				(this.state.initialSyncPending ||
+					(Object.keys(this.state.base).length === 0 && this.state.lastSeq === 0))
 			) {
 				this.awaitingUserAction = true;
 			}
@@ -797,14 +843,16 @@ export class SyncEngine {
 		existingPathsLower: Set<string>,
 		conflicts: string[],
 		skippedErrors: string[],
+		shouldStop: () => boolean,
 	): Promise<{ stateChanged: boolean; remoteIncomplete: boolean; requestRerun: boolean }> {
+		const stopped = { stateChanged: false, remoteIncomplete: true, requestRerun: false };
 		try {
 			switch (action.type) {
 				case "delete_local": {
 					const res = await this.vaultFs.deleteLocalFile(
 						action.path,
 						localEntry,
-						Boolean(action.moveToTrash),
+						shouldStop,
 					);
 					if (res.changedConcurrently) {
 						this.debug("Skipped delete_local due to concurrent local edit:", action.path);
@@ -817,6 +865,7 @@ export class SyncEngine {
 
 				case "pull": {
 					const downloaded = await this.client.downloadFile(action.path);
+					if (shouldStop()) return stopped;
 					if (action.remoteHash && downloaded.hash !== action.remoteHash) {
 						// Server changed between changes poll and GET; rerun to reconcile cleanly.
 						return { stateChanged: false, remoteIncomplete: true, requestRerun: true };
@@ -826,6 +875,7 @@ export class SyncEngine {
 						downloaded.data,
 						downloaded.hash,
 						localEntry,
+						shouldStop,
 					);
 					if (writeRes.changedConcurrently) {
 						this.debug("Skipped pull overwrite due to concurrent local edit:", action.path);
@@ -835,13 +885,7 @@ export class SyncEngine {
 						hash: downloaded.hash,
 						seq: action.remoteSeq ?? this.state.lastSeq,
 					};
-					if (writeRes.size !== undefined && writeRes.mtime !== undefined) {
-						this.state.hashCache[action.path] = {
-							hash: downloaded.hash,
-							size: writeRes.size,
-							mtime: writeRes.mtime,
-						};
-					}
+					delete this.state.hashCache[action.path];
 					return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 				}
 
@@ -852,8 +896,14 @@ export class SyncEngine {
 
 					if (action.conflictKind === "edit_delete") {
 						const localBytes = await this.vaultFs.readLocalBytes(action.path, localEntry?.rawPath);
-						await this.vaultFs.writeConflictCopy(conflictPath, localBytes);
-						const delRes = await this.vaultFs.deleteLocalFile(action.path, localEntry, false);
+						if (shouldStop()) return stopped;
+						if (!localEntry || sha256Hex(localBytes) !== localEntry.hash) {
+							delete this.state.hashCache[action.path];
+							return { ...stopped, requestRerun: true };
+						}
+						await this.vaultFs.writeConflictCopy(conflictPath, localBytes, shouldStop);
+						if (shouldStop()) return stopped;
+						const delRes = await this.vaultFs.deleteLocalFile(action.path, localEntry, shouldStop);
 						if (delRes.changedConcurrently) {
 							return { stateChanged: false, remoteIncomplete: true, requestRerun: true };
 						}
@@ -863,20 +913,25 @@ export class SyncEngine {
 						return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 					}
 
-					// edit_edit: download remote first so network errors leave no stray conflict copy.
+					// Download first so a network error cannot leave a stray conflict copy.
 					const downloaded = await this.client.downloadFile(action.path);
+					if (shouldStop()) return stopped;
+					if (downloaded.hash !== action.remoteHash) return { ...stopped, requestRerun: true };
 					const localBytes = await this.vaultFs.readLocalBytes(action.path, localEntry?.rawPath);
+					if (shouldStop()) return stopped;
 					const curLocalHash = localEntry ? sha256Hex(localBytes) : null;
 					if (localEntry && curLocalHash !== localEntry.hash) {
 						// File changed in editor while downloading; rerun so conflict copy captures clean state.
 						return { stateChanged: false, remoteIncomplete: true, requestRerun: true };
 					}
-					await this.vaultFs.writeConflictCopy(conflictPath, localBytes);
+					await this.vaultFs.writeConflictCopy(conflictPath, localBytes, shouldStop);
+					if (shouldStop()) return stopped;
 					const writeRes = await this.vaultFs.writePulledFile(
 						action.path,
 						downloaded.data,
 						downloaded.hash,
 						localEntry,
+						shouldStop,
 					);
 					if (writeRes.changedConcurrently) {
 						return { stateChanged: false, remoteIncomplete: true, requestRerun: true };
@@ -885,13 +940,7 @@ export class SyncEngine {
 						hash: downloaded.hash,
 						seq: action.remoteSeq ?? this.state.lastSeq,
 					};
-					if (writeRes.size !== undefined && writeRes.mtime !== undefined) {
-						this.state.hashCache[action.path] = {
-							hash: downloaded.hash,
-							size: writeRes.size,
-							mtime: writeRes.mtime,
-						};
-					}
+					delete this.state.hashCache[action.path];
 					conflicts.push(conflictPath);
 					return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 				}
@@ -901,41 +950,19 @@ export class SyncEngine {
 						delete this.state.base[action.path];
 						return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 					}
+					if (await this.vaultFs.localFileExists(action.path)) {
+						return { ...stopped, requestRerun: true };
+					}
+					if (shouldStop()) return stopped;
 					try {
 						await this.client.deleteFile(action.path, action.expectedRemoteHash);
 						delete this.state.base[action.path];
 						delete this.state.hashCache[action.path];
 						return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 					} catch (err) {
-						if (err instanceof PlainSyncApiError && err.kind === "conflict") {
-							if (err.code === "etag_mismatch") {
-								// Remote changed before our delete: restore remote edits locally.
-								const downloaded = await this.client.downloadFile(action.path);
-								const writeRes = await this.vaultFs.writePulledFile(
-									action.path,
-									downloaded.data,
-									downloaded.hash,
-									undefined,
-								);
-								if (writeRes.written) {
-									this.state.base[action.path] = {
-										hash: downloaded.hash,
-										seq: err.current?.seq ?? this.state.lastSeq,
-									};
-									if (writeRes.size !== undefined && writeRes.mtime !== undefined) {
-										this.state.hashCache[action.path] = {
-											hash: downloaded.hash,
-											size: writeRes.size,
-											mtime: writeRes.mtime,
-										};
-									}
-									return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
-								}
-								return { stateChanged: false, remoteIncomplete: false, requestRerun: true };
-							}
-							if (err.code === "file_busy") {
-								return { stateChanged: false, remoteIncomplete: false, requestRerun: true };
-							}
+						if (err instanceof PlainSyncApiError && err.kind === "conflict"
+							&& (err.code === "etag_mismatch" || err.code === "file_busy")) {
+							return { ...stopped, requestRerun: true };
 						}
 						throw err;
 					}
@@ -951,18 +978,23 @@ export class SyncEngine {
 						maxFileSizeBytes,
 					);
 					if (preLimitErr) {
-						console.warn(`[PlainSync] Skipping ${preLimitErr}`);
+						this.debug("Skipping", preLimitErr);
 						skippedErrors.push(preLimitErr);
 						return { stateChanged: false, remoteIncomplete: false, requestRerun: false };
 					}
 					const readRes = await this.vaultFs.readLocalFileForPush(localEntry);
+					if (shouldStop()) return stopped;
+					if (readRes.hash !== localEntry.hash) {
+						delete this.state.hashCache[action.path];
+						return { ...stopped, requestRerun: true };
+					}
 					const postLimitErr = checkUploadSizeLimit(
 						action.path,
 						readRes.data.byteLength,
 						maxFileSizeBytes,
 					);
 					if (postLimitErr) {
-						console.warn(`[PlainSync] Skipping ${postLimitErr}`);
+						this.debug("Skipping", postLimitErr);
 						skippedErrors.push(postLimitErr);
 						return { stateChanged: false, remoteIncomplete: false, requestRerun: false };
 					}
@@ -979,11 +1011,6 @@ export class SyncEngine {
 							hash: readRes.hash,
 							seq: uploaded.seq,
 						};
-						this.state.hashCache[action.path] = {
-							hash: readRes.hash,
-							size: readRes.size,
-							mtime: readRes.mtime,
-						};
 						return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
 					} catch (err) {
 						if (err instanceof PlainSyncApiError && err.kind === "conflict") {
@@ -991,16 +1018,7 @@ export class SyncEngine {
 								return { stateChanged: false, remoteIncomplete: false, requestRerun: true };
 							}
 							if (err.code === "etag_mismatch") {
-								return this.handlePutConflict(
-									action,
-									localEntry,
-									readRes.data,
-									readRes.hash,
-									err,
-									deviceName,
-									existingPathsLower,
-									conflicts,
-								);
+								return { ...stopped, requestRerun: true };
 							}
 						}
 						throw err;
@@ -1021,76 +1039,17 @@ export class SyncEngine {
 			) {
 				throw err;
 			}
-			const msg = errorMessage(err);
-			console.error("[PlainSync] Failed action", action.type, action.path, err);
+			const msg = this.client.redact(errorMessage(err));
+			console.error("[PlainSync] Failed action", action.type, action.path, msg);
 			skippedErrors.push(`${action.path}: ${msg}`);
 			const remoteAction = action.type === "pull" || action.type === "delete_local" || action.type === "conflict";
 			return { stateChanged: false, remoteIncomplete: remoteAction, requestRerun: false };
 		}
 	}
 
-	private async handlePutConflict(
-		action: SyncAction,
-		localEntry: LocalFileEntry,
-		uploadedData: ArrayBuffer,
-		uploadedHash: string,
-		err: PlainSyncApiError,
-		deviceName: string,
-		existingPathsLower: Set<string>,
-		conflicts: string[],
-	): Promise<{ stateChanged: boolean; remoteIncomplete: boolean; requestRerun: boolean }> {
-		const current = err.current;
-		if (current && !current.deleted && current.hash === uploadedHash) {
-			this.state.base[action.path] = {
-				hash: uploadedHash,
-				seq: current.seq,
-			};
-			return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
-		}
-
-		const conflictPath = buildConflictPath(action.path, deviceName, new Date(), existingPathsLower);
-		existingPathsLower.add(conflictPath.toLowerCase());
-
-		if (!current || current.deleted) {
-			// Server deleted (or no longer has) the file while we edited.
-			await this.vaultFs.writeConflictCopy(conflictPath, uploadedData);
-			await this.vaultFs.deleteLocalFile(action.path, localEntry, false);
-			delete this.state.base[action.path];
-			delete this.state.hashCache[action.path];
-			conflicts.push(conflictPath);
-			return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
-		}
-
-		// Server has a different live version: save local version as conflict copy, pull remote.
-		const downloaded = await this.client.downloadFile(action.path);
-		await this.vaultFs.writeConflictCopy(conflictPath, uploadedData);
-		const writeRes = await this.vaultFs.writePulledFile(
-			action.path,
-			downloaded.data,
-			downloaded.hash,
-			localEntry,
-		);
-		if (writeRes.changedConcurrently) {
-			return { stateChanged: false, remoteIncomplete: false, requestRerun: true };
-		}
-		this.state.base[action.path] = {
-			hash: downloaded.hash,
-			seq: current?.seq ?? this.state.lastSeq,
-		};
-		if (writeRes.size !== undefined && writeRes.mtime !== undefined) {
-			this.state.hashCache[action.path] = {
-				hash: downloaded.hash,
-				size: writeRes.size,
-				mtime: writeRes.mtime,
-			};
-		}
-		conflicts.push(conflictPath);
-		return { stateChanged: true, remoteIncomplete: false, requestRerun: false };
-	}
-
 	private handleSyncError(err: unknown, manual: boolean): void {
 		if (isTransientNetworkError(err)) {
-			const msg = errorMessage(err);
+			const msg = this.client.redact(errorMessage(err));
 			this.debug("Server offline:", msg);
 			this.updateStatus({
 				kind: "offline",
@@ -1126,8 +1085,8 @@ export class SyncEngine {
 			return;
 		}
 
-		const msg = errorMessage(err);
-		console.error("[PlainSync] Unexpected sync error:", err);
+		const msg = this.client.redact(errorMessage(err));
+		console.error("[PlainSync] Unexpected sync error:", msg);
 		this.updateStatus({
 			kind: "error",
 			summary: "Error",
@@ -1170,8 +1129,8 @@ export class SyncEngine {
 	}
 
 	private askMassDeleteConfirmation(
-		deleteCount: number,
-		localCount: number,
+		destination: string,
+		fileCount: number,
 		samplePaths: string[],
 	): Promise<boolean> {
 		return new Promise((resolve) => {
@@ -1180,8 +1139,8 @@ export class SyncEngine {
 				return;
 			}
 			const modal = new MassDeleteModal(this.app, {
-				deleteCount,
-				localCount,
+				destination,
+				fileCount,
 				samplePaths,
 				onResolve: (allow) => {
 					if (this.activeModal === modal) {
@@ -1203,9 +1162,8 @@ export class SyncEngine {
 	}
 
 	private async flushPersistState(): Promise<void> {
-		if (this.persistPromise) {
-			await this.persistPromise;
-		}
+		await this.persistPromise;
+		if (this.persistFailed) await this.persistState();
 	}
 
 	private async drainPersistState(): Promise<void> {
@@ -1214,6 +1172,8 @@ export class SyncEngine {
 				this.persistPending = false;
 				await this.persistState();
 			}
+		} catch {
+			// The next flush retries the dirty state before advancing the cursor.
 		} finally {
 			this.persistPromise = null;
 		}
@@ -1222,17 +1182,16 @@ export class SyncEngine {
 	private async persistState(): Promise<void> {
 		try {
 			await this.vaultFs.saveSyncState(this.state);
-		} catch (err) {
-			console.error("[PlainSync] Failed to write sync-state.json:", err);
+			this.persistFailed = false;
+		} catch {
+			this.persistFailed = true;
+			throw new Error("Could not write the sync state.");
 		}
 	}
 
 	private updateStatus(patch: Partial<SyncStatusInfo>): void {
-		this.status = {
-			...this.status,
-			...patch,
-		};
-		this.onStatusChange(this.status);
+		this.status = { ...this.status, ...patch };
+		if (!this.unloaded) this.onStatusChange(this.status);
 	}
 
 	private debug(...args: unknown[]): void {

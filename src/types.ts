@@ -45,7 +45,6 @@ export interface ServerErrorBody {
 	error?: string;
 	code?: string;
 	current?: RemoteEntry | null;
-	conflict_path?: string;
 }
 
 export interface ImportConfig {
@@ -94,6 +93,7 @@ export interface SyncState {
 	vaultId: string | null;
 	deviceName: string | null;
 	lastSeq: number;
+	initialSyncPending?: true;
 	base: Record<string, BaseEntry>;
 	hashCache: Record<string, HashCacheEntry>;
 }

@@ -1,4 +1,4 @@
-import { type App, TFile, normalizePath } from "obsidian";
+import { type App, MarkdownView, TFile, normalizePath } from "obsidian";
 import {
 	IgnoreMatcher,
 	isHiddenPath,
@@ -15,84 +15,6 @@ import {
 } from "./syncState.ts";
 import type { HashCacheEntry, LocalFileEntry, SyncState } from "./types.ts";
 
-const ECHO_GRACE_MS = 2500;
-
-interface EchoRecord {
-	expiresAt: number;
-	expectedSize?: number;
-	deleted?: boolean;
-}
-
-export class EchoGuard {
-	private readonly inFlight = new Set<string>();
-	private readonly recent = new Map<string, EchoRecord>();
-
-	begin(nfcPath: string): void {
-		this.inFlight.add(nfcPath);
-	}
-
-	endWrite(nfcPath: string, size: number): void {
-		this.inFlight.delete(nfcPath);
-		this.recent.set(nfcPath, {
-			expiresAt: Date.now() + ECHO_GRACE_MS,
-			expectedSize: size,
-		});
-		this.pruneExpired();
-	}
-
-	endDelete(nfcPath: string): void {
-		this.inFlight.delete(nfcPath);
-		this.recent.set(nfcPath, {
-			expiresAt: Date.now() + ECHO_GRACE_MS,
-			deleted: true,
-		});
-		this.pruneExpired();
-	}
-
-	endAborted(nfcPath: string): void {
-		this.inFlight.delete(nfcPath);
-	}
-
-	shouldSuppress(nfcPath: string, currentSize?: number): boolean {
-		if (this.inFlight.has(nfcPath)) {
-			return true;
-		}
-		const rec = this.recent.get(nfcPath);
-		if (!rec) {
-			return false;
-		}
-		if (Date.now() > rec.expiresAt) {
-			this.recent.delete(nfcPath);
-			return false;
-		}
-		if (rec.deleted) {
-			return true;
-		}
-		if (currentSize !== undefined && rec.expectedSize !== undefined && currentSize !== rec.expectedSize) {
-			this.recent.delete(nfcPath);
-			return false;
-		}
-		return true;
-	}
-
-	clear(): void {
-		this.inFlight.clear();
-		this.recent.clear();
-	}
-
-	private pruneExpired(): void {
-		if (this.recent.size <= 256) {
-			return;
-		}
-		const now = Date.now();
-		for (const [k, v] of this.recent.entries()) {
-			if (now > v.expiresAt) {
-				this.recent.delete(k);
-			}
-		}
-	}
-}
-
 export interface LocalScanResult {
 	files: Map<string, LocalFileEntry>;
 	unreadablePaths: Set<string>;
@@ -103,8 +25,6 @@ export interface LocalScanResult {
 export interface WritePullResult {
 	written: boolean;
 	changedConcurrently?: boolean;
-	size?: number;
-	mtime?: number;
 }
 
 export interface DeleteLocalResult {
@@ -115,8 +35,6 @@ export interface DeleteLocalResult {
 export interface ReadForPushResult {
 	data: ArrayBuffer;
 	hash: string;
-	size: number;
-	mtime: number;
 }
 
 function errorMessage(err: unknown): string {
@@ -126,7 +44,7 @@ function errorMessage(err: unknown): string {
 export class VaultFs {
 	private readonly app: App;
 	private readonly pluginId: string;
-	readonly echoGuard = new EchoGuard();
+	private savedState: string | null = null;
 
 	constructor(app: App, pluginId: string) {
 		this.app = app;
@@ -143,25 +61,25 @@ export class VaultFs {
 
 	async loadSyncState(): Promise<ParsedSyncState> {
 		const path = this.stateFilePath();
-		try {
-			const exists = await this.app.vault.adapter.exists(path);
-			if (!exists) {
-				return { state: createEmptySyncState(), recoveredFromCorruption: false };
-			}
-			const raw = await this.app.vault.adapter.read(path);
-			return parseSyncState(raw);
-		} catch {
-			return { state: createEmptySyncState(), recoveredFromCorruption: true };
+		const adapter = this.app.vault.adapter;
+		if (!await adapter.exists(path)) {
+			return { state: createEmptySyncState(), recoveredFromCorruption: false };
 		}
+		const parsed = parseSyncState(await adapter.read(path));
+		this.savedState = parsed.recoveredFromCorruption ? null : serializeSyncState(parsed.state);
+		return parsed;
 	}
 
 	async saveSyncState(state: SyncState): Promise<void> {
+		const serialized = serializeSyncState(state);
+		if (serialized === this.savedState) return;
 		const path = this.stateFilePath();
 		const dir = parentDir(path);
 		if (dir) {
 			await this.ensureAdapterDir(dir);
 		}
-		await this.app.vault.adapter.write(path, serializeSyncState(state));
+		await this.app.vault.adapter.write(path, serialized);
+		this.savedState = serialized;
 	}
 
 	async scanLocalFiles(
@@ -308,15 +226,8 @@ export class VaultFs {
 		if (shouldStop?.()) {
 			return;
 		}
-		let listed: { files: string[]; folders: string[] };
-		try {
-			listed = await this.app.vault.adapter.list(dir);
-		} catch (err) {
-			if (dir) {
-				skippedErrors.push(`${dir}: failed to list directory (${errorMessage(err)})`);
-			}
-			return;
-		}
+		// An unreadable directory is not evidence that its files were deleted.
+		const listed = await this.app.vault.adapter.list(dir);
 
 		for (const fileRaw of listed.files) {
 			if (shouldStop?.()) {
@@ -380,28 +291,8 @@ export class VaultFs {
 	}
 
 	async readLocalFileForPush(localEntry: LocalFileEntry): Promise<ReadForPushResult> {
-		if (!localEntry.hidden) {
-			const existing = this.getNormalTFile(localEntry.rawPath) ?? this.getNormalTFile(localEntry.path);
-			if (!existing) {
-				throw new Error("Local file disappeared before upload");
-			}
-			const data = await this.app.vault.readBinary(existing);
-			return {
-				data,
-				hash: sha256Hex(data),
-				size: existing.stat.size,
-				mtime: existing.stat.mtime,
-			};
-		}
-
-		const data = await this.app.vault.adapter.readBinary(localEntry.rawPath);
-		const st = await this.app.vault.adapter.stat(localEntry.rawPath);
-		return {
-			data,
-			hash: sha256Hex(data),
-			size: st?.size ?? data.byteLength,
-			mtime: st?.mtime ?? localEntry.mtime,
-		};
+		const data = await this.readLocalBytes(localEntry.path, localEntry.rawPath);
+		return { data, hash: sha256Hex(data) };
 	}
 
 	async readLocalBytes(nfcPath: string, rawPath?: string): Promise<ArrayBuffer> {
@@ -415,15 +306,30 @@ export class VaultFs {
 		return this.app.vault.adapter.readBinary(targetRaw);
 	}
 
-	/**
-	 * Safely writes a pulled file, re-checking whether the local file changed during the sync pass
-	 * so fresh edits in an open editor tab are never overwritten.
-	 */
+	async localFileExists(path: string): Promise<boolean> {
+		if (!isHiddenPath(path)) {
+			return normalizeRelPath(this.getNormalTFile(path)?.path ?? "") === path;
+		}
+		// An adapter stat can match the new spelling of a case-only rename.
+		const adapter = this.app.vault.adapter;
+		let dir = "";
+		const segments = path.split("/");
+		for (const segment of segments.slice(0, -1)) {
+			const next = dir ? `${dir}/${segment}` : segment;
+			const listed = await adapter.list(dir);
+			const exact = listed.folders.find((entry) => normalizeRelPath(entry) === normalizeRelPath(next));
+			if (!exact) return false;
+			dir = exact;
+		}
+		return (await adapter.list(dir)).files.some((entry) => normalizeRelPath(entry) === path);
+	}
+
 	async writePulledFile(
 		nfcPath: string,
 		data: ArrayBuffer,
 		incomingHash: string,
 		expectedLocal: LocalFileEntry | undefined,
+		shouldStop: () => boolean,
 	): Promise<WritePullResult> {
 		const pathErr = validateSyncPath(nfcPath);
 		if (pathErr) {
@@ -431,174 +337,95 @@ export class VaultFs {
 		}
 
 		const hidden = isHiddenPath(nfcPath);
-		const targetPath = normalizePath(expectedLocal?.rawPath ?? nfcPath);
+		const path = normalizePath(expectedLocal?.rawPath ?? nfcPath);
+		const vault = this.app.vault;
+		const existing = hidden ? null : this.getNormalTFile(path);
+		const parent = parentDir(path);
+		if (parent) {
+			await (hidden ? this.ensureAdapterDir(parent) : this.ensureNormalFolder(parent));
+		}
 
-		if (!hidden) {
-			const existing = this.getNormalTFile(targetPath) ?? this.getNormalTFile(nfcPath);
-			if (existing) {
-				if (await this.hasNormalFileChanged(existing, expectedLocal, incomingHash)) {
-					return { written: false, changedConcurrently: true };
-				}
-				this.echoGuard.begin(nfcPath);
-				try {
-					await this.app.vault.modifyBinary(existing, data);
-					this.echoGuard.endWrite(nfcPath, existing.stat.size);
-					return {
-						written: true,
-						size: existing.stat.size,
-						mtime: existing.stat.mtime,
-					};
-				} catch (err) {
-					this.echoGuard.endAborted(nfcPath);
-					throw err;
-				}
-			}
-
-			// File does not exist locally yet: make sure no hidden/raw race created it.
-			const parent = parentDir(nfcPath);
-			if (parent) {
-				await this.ensureNormalFolder(parent);
-			}
-			this.echoGuard.begin(nfcPath);
+		const changed = { written: false, changedConcurrently: true };
+		if (existing?.extension.toLowerCase() === "md") {
+			const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+			const incoming = decoder.decode(data);
+			const encoder = new TextEncoder();
+			const concurrentEdit = new Error("Local file changed during sync.");
 			try {
-				const created = await this.app.vault.createBinary(normalizePath(nfcPath), data);
-				this.echoGuard.endWrite(nfcPath, created.stat.size);
-				return {
-					written: true,
-					size: created.stat.size,
-					mtime: created.stat.mtime,
-				};
+				await vault.process(existing, (current) => {
+					const hash = sha256Hex(encoder.encode(current));
+					if (shouldStop() || existing.path !== path || this.hasUnsavedEdits(existing, current) ||
+						(hash !== expectedLocal?.hash && hash !== incomingHash)) {
+						throw concurrentEdit;
+					}
+					return incoming;
+				});
 			} catch (err) {
-				this.echoGuard.endAborted(nfcPath);
+				if (err === concurrentEdit) return changed;
 				throw err;
 			}
-		}
-
-		// Hidden file: operate via vault.adapter without casting to FileSystemAdapter.
-		const existingStat = await this.app.vault.adapter.stat(targetPath);
-		if (existingStat && existingStat.type === "file") {
-			if (await this.hasHiddenFileChanged(targetPath, existingStat, expectedLocal, incomingHash)) {
-				return { written: false, changedConcurrently: true };
+		} else if (existing || (hidden && await vault.adapter.exists(path))) {
+			const current = await this.readLocalBytes(nfcPath, path);
+			const hash = sha256Hex(current);
+			if (shouldStop() || (hash !== expectedLocal?.hash && hash !== incomingHash)) return changed;
+			if (existing) {
+				if (existing.path !== path) return changed;
+				await vault.modifyBinary(existing, data);
+			} else {
+				await vault.adapter.writeBinary(path, data);
+			}
+		} else {
+			if (shouldStop() || expectedLocal) return changed;
+			if (hidden) {
+				await vault.adapter.writeBinary(path, data);
+			} else {
+				await vault.createBinary(path, data);
 			}
 		}
-		const parent = parentDir(nfcPath);
-		if (parent) {
-			await this.ensureAdapterDir(parent);
-		}
-		this.echoGuard.begin(nfcPath);
-		try {
-			await this.app.vault.adapter.writeBinary(targetPath, data);
-			const st = await this.app.vault.adapter.stat(targetPath);
-			const size = st?.size ?? data.byteLength;
-			this.echoGuard.endWrite(nfcPath, size);
-			return {
-				written: true,
-				size,
-				mtime: st?.mtime ?? Date.now(),
-			};
-		} catch (err) {
-			this.echoGuard.endAborted(nfcPath);
-			throw err;
-		}
+		return { written: true };
 	}
 
-	async writeConflictCopy(conflictNfcPath: string, data: ArrayBuffer): Promise<void> {
-		const pathErr = validateSyncPath(conflictNfcPath);
-		if (pathErr) {
-			throw new Error(`Invalid conflict path ${conflictNfcPath}: ${pathErr}`);
-		}
-		const norm = normalizePath(conflictNfcPath);
-		const hidden = isHiddenPath(conflictNfcPath);
-
-		if (!hidden) {
-			const parent = parentDir(conflictNfcPath);
-			if (parent) {
-				await this.ensureNormalFolder(parent);
-			}
-			this.echoGuard.begin(conflictNfcPath);
-			try {
-				const existing = this.getNormalTFile(norm);
-				if (existing) {
-					await this.app.vault.modifyBinary(existing, data);
-				} else {
-					await this.app.vault.createBinary(norm, data);
-				}
-				this.echoGuard.endWrite(conflictNfcPath, data.byteLength);
-			} catch (err) {
-				this.echoGuard.endAborted(conflictNfcPath);
-				throw err;
-			}
-			return;
-		}
-
-		const parent = parentDir(conflictNfcPath);
-		if (parent) {
-			await this.ensureAdapterDir(parent);
-		}
-		this.echoGuard.begin(conflictNfcPath);
-		try {
-			await this.app.vault.adapter.writeBinary(norm, data);
-			this.echoGuard.endWrite(conflictNfcPath, data.byteLength);
-		} catch (err) {
-			this.echoGuard.endAborted(conflictNfcPath);
-			throw err;
+	async writeConflictCopy(conflictNfcPath: string, data: ArrayBuffer, shouldStop: () => boolean): Promise<void> {
+		const result = await this.writePulledFile(conflictNfcPath, data, sha256Hex(data), undefined, shouldStop);
+		if (!result.written && !shouldStop()) {
+			throw new Error("Conflict copy path is already in use.");
 		}
 	}
 
 	async deleteLocalFile(
 		nfcPath: string,
 		expectedLocal: LocalFileEntry | undefined,
-		moveHiddenToTrash: boolean,
+		shouldStop: () => boolean,
 	): Promise<DeleteLocalResult> {
 		const hidden = isHiddenPath(nfcPath);
-		const targetRaw = normalizePath(expectedLocal?.rawPath ?? nfcPath);
-
-		if (!hidden) {
-			const existing = this.getNormalTFile(targetRaw) ?? this.getNormalTFile(nfcPath);
-			if (!existing) {
-				await this.cleanupEmptyParentDirs(nfcPath);
-				return { deleted: true };
-			}
-			if (expectedLocal && await this.hasNormalFileChanged(existing, expectedLocal, null)) {
+		const path = normalizePath(expectedLocal?.rawPath ?? nfcPath);
+		const vault = this.app.vault;
+		const file = hidden ? null : this.getNormalTFile(path);
+		if (file || (hidden && await vault.adapter.exists(path))) {
+			const bytes = await this.readLocalBytes(nfcPath, path);
+			if (shouldStop() || sha256Hex(bytes) !== expectedLocal?.hash ||
+				(file && (file.path !== path || this.hasUnsavedEdits(file, new TextDecoder().decode(bytes))))) {
 				return { deleted: false, changedConcurrently: true };
 			}
-			this.echoGuard.begin(nfcPath);
-			try {
-				await this.app.fileManager.trashFile(existing);
-				this.echoGuard.endDelete(nfcPath);
-			} catch (err) {
-				this.echoGuard.endAborted(nfcPath);
-				throw err;
+			if (file) {
+				await this.app.fileManager.trashFile(file);
+			} else {
+				await vault.adapter.trashLocal(path);
 			}
-			await this.cleanupEmptyParentDirs(nfcPath);
-			return { deleted: true };
 		}
-
-		const st = await this.app.vault.adapter.stat(targetRaw);
-		if (!st || st.type !== "file") {
-			await this.cleanupEmptyParentDirs(nfcPath);
-			return { deleted: true };
-		}
-		if (expectedLocal && await this.hasHiddenFileChanged(targetRaw, st, expectedLocal, null)) {
-			return { deleted: false, changedConcurrently: true };
-		}
-
-		this.echoGuard.begin(nfcPath);
-		try {
-			if (moveHiddenToTrash) {
-				await this.archiveHiddenToObsidianTrash(targetRaw, nfcPath);
-			}
-			await this.app.vault.adapter.remove(targetRaw);
-			this.echoGuard.endDelete(nfcPath);
-		} catch (err) {
-			this.echoGuard.endAborted(nfcPath);
-			throw err;
-		}
-		await this.cleanupEmptyParentDirs(nfcPath);
+		if (!shouldStop()) await this.cleanupEmptyParentDirs(nfcPath);
 		return { deleted: true };
 	}
 
-	async cleanupEmptyParentDirs(nfcPath: string): Promise<void> {
+	private hasUnsavedEdits(file: TFile, diskText: string): boolean {
+		if (file.extension.toLowerCase() !== "md") return false;
+		const text = diskText.replace(/\r\n/g, "\n");
+		return this.app.workspace.getLeavesOfType("markdown").some(({ view }) =>
+			view instanceof MarkdownView && view.file === file && view.editor.getValue() !== text,
+		);
+	}
+
+	private async cleanupEmptyParentDirs(nfcPath: string): Promise<void> {
 		let dir = parentDir(nfcPath);
 		const configLower = this.configDir.toLowerCase();
 
@@ -626,65 +453,6 @@ export class VaultFs {
 		}
 	}
 
-	private async archiveHiddenToObsidianTrash(rawPath: string, nfcPath: string): Promise<void> {
-		const data = await this.app.vault.adapter.readBinary(rawPath);
-		const trashPath = normalizePath(`.trash/${nfcPath}`);
-		const trashParent = parentDir(trashPath);
-		if (trashParent) {
-			await this.ensureAdapterDir(trashParent);
-		}
-		await this.app.vault.adapter.writeBinary(trashPath, data);
-	}
-
-	private async hasNormalFileChanged(
-		file: TFile,
-		expectedLocal: LocalFileEntry | undefined,
-		incomingHash: string | null,
-	): Promise<boolean> {
-		if (!expectedLocal) {
-			const curBytes = await this.app.vault.readBinary(file);
-			const curHash = sha256Hex(curBytes);
-			return incomingHash === null || curHash !== incomingHash;
-		}
-		if (file.stat.mtime === expectedLocal.mtime && file.stat.size === expectedLocal.size) {
-			return false;
-		}
-		const curBytes = await this.app.vault.readBinary(file);
-		const curHash = sha256Hex(curBytes);
-		if (curHash === expectedLocal.hash) {
-			return false;
-		}
-		if (incomingHash !== null && curHash === incomingHash) {
-			return false;
-		}
-		return true;
-	}
-
-	private async hasHiddenFileChanged(
-		rawPath: string,
-		st: { mtime: number; size: number },
-		expectedLocal: LocalFileEntry | undefined,
-		incomingHash: string | null,
-	): Promise<boolean> {
-		if (!expectedLocal) {
-			const curBytes = await this.app.vault.adapter.readBinary(rawPath);
-			const curHash = sha256Hex(curBytes);
-			return incomingHash === null || curHash !== incomingHash;
-		}
-		if (st.mtime === expectedLocal.mtime && st.size === expectedLocal.size) {
-			return false;
-		}
-		const curBytes = await this.app.vault.adapter.readBinary(rawPath);
-		const curHash = sha256Hex(curBytes);
-		if (curHash === expectedLocal.hash) {
-			return false;
-		}
-		if (incomingHash !== null && curHash === incomingHash) {
-			return false;
-		}
-		return true;
-	}
-
 	private getNormalTFile(path: string): TFile | null {
 		const found = this.app.vault.getAbstractFileByPath(normalizePath(path));
 		return found instanceof TFile ? found : null;
@@ -699,8 +467,8 @@ export class VaultFs {
 			if (!this.app.vault.getAbstractFileByPath(norm)) {
 				try {
 					await this.app.vault.createFolder(norm);
-				} catch {
-					// Folder may already exist on disk or have been created concurrently.
+				} catch (err) {
+					if (!this.app.vault.getAbstractFileByPath(norm)) throw err;
 				}
 			}
 		}
@@ -715,8 +483,8 @@ export class VaultFs {
 			if (!(await this.app.vault.adapter.exists(norm))) {
 				try {
 					await this.app.vault.adapter.mkdir(norm);
-				} catch {
-					// Directory may already exist concurrently.
+				} catch (err) {
+					if (!(await this.app.vault.adapter.exists(norm))) throw err;
 				}
 			}
 		}

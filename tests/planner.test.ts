@@ -281,7 +281,6 @@ void describe("planSync initial connection modes", () => {
 		});
 		const matchByPath = new Map(match.actions.map((a) => [a.path, a]));
 		assert.equal(matchByPath.get("only-local.md")?.type, "delete_local");
-		assert.equal(matchByPath.get("only-local.md")?.moveToTrash, true);
 		assert.equal(matchByPath.get("diverged.md")?.type, "pull");
 		assert.equal(match.massDeleteTriggered, false);
 	});

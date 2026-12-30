@@ -20,17 +20,17 @@ Unlike blob- or database-based sync tools, PlainSync keeps your vault as ordinar
 
 1. On your PlainSync server, create a device token and import URI:
    ```bash
-   docker run --rm ghcr.io/<owner>/plainsync:latest token new \
+   docker compose exec -T plainsync /usr/local/bin/plainsync token new \
      --vault main \
      --device my-laptop \
      --server-url https://sync.example.com \
      --local-url http://192.168.1.10:8787
    ```
-   Add the generated `[[devices]]` snippet to the server's `config.toml` and restart the server.
+   The running server registers the device and prints its import URI.
 
 2. In Obsidian, open **Settings → PlainSync** and click **Import config**. Paste the single-line `plainsync://import#...` URI generated above.
 
-   You can also fill in **Server URL**, optional **Local URL**, and **Access token** manually.
+   You can also fill in **Server URL**, optional **Local URL**, and **Access token** manually. The import URI contains your access token. Keep it private.
 
 3. Click **Test connection** to verify reachability, protocol version, and vault identity.
 
@@ -53,6 +53,8 @@ If both **Local URL** (e.g. `http://192.168.1.10:8787`) and **Server URL** (e.g.
 - **Credentials:** your device bearer token is stored locally in the plugin's `data.json` inside your vault's plugin directory and is transmitted in the `Authorization: Bearer` header.
 
 ## Important notes
+
+Bulk deletions require confirmation before PlainSync applies them to your local vault or server vault.
 
 ### Do not mix with iCloud, OneDrive, Dropbox, or other sync tools
 Do **not** place a PlainSync-managed vault inside a folder simultaneously synced by iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing, or Obsidian Sync. Running two sync engines against the same folder can cause duplicate conflict copies or unintended file deletions.

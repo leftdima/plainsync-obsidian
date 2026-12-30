@@ -47,9 +47,8 @@ export class ImportConfigModal extends Modal {
 				const parsed = parseImportUri(textarea.value);
 				void this.onImported(parsed).then(() => {
 					this.close();
-				}).catch((err: unknown) => {
-					const msg = err instanceof Error ? err.message : String(err);
-					errorEl.setText(msg);
+				}).catch(() => {
+					errorEl.setText("Could not save connection settings.");
 				});
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
@@ -221,8 +220,8 @@ export class InitialSyncModal extends Modal {
 }
 
 export interface MassDeleteModalOptions {
-	deleteCount: number;
-	localCount: number;
+	destination: string;
+	fileCount: number;
 	samplePaths: string[];
 	onResolve: (allow: boolean) => void;
 }
@@ -242,13 +241,9 @@ export class MassDeleteModal extends Modal {
 
 		this.setTitle("Confirm mass deletion");
 
-		const percent = this.opts.localCount > 0
-			? Math.round((this.opts.deleteCount * 100) / this.opts.localCount)
-			: 100;
-
 		contentEl.createDiv({
 			cls: "plainsync-modal-warning",
-			text: `The server requested deleting ${this.opts.deleteCount} of ${this.opts.localCount} local files (${percent}%).`,
+			text: `Sync would delete ${this.opts.samplePaths.length} of ${this.opts.fileCount} files in the ${this.opts.destination}.`,
 		});
 
 		contentEl.createEl("p", {

@@ -53,8 +53,8 @@ void describe("syncState persistence and corruption recovery", () => {
 			assert.equal(parsed.recoveredFromCorruption, true, `expected corruption recovery for: ${bad}`);
 			assert.equal(parsed.state.lastSeq, 0);
 			assert.equal(parsed.state.vaultUuid, null);
-			assert.deepEqual(parsed.state.base, {});
-			assert.deepEqual(parsed.state.hashCache, {});
+			assert.equal(Object.keys(parsed.state.base).length, 0);
+			assert.equal(Object.keys(parsed.state.hashCache).length, 0);
 		}
 
 		// Feed recovered empty state into planSync: identical local/remote files match without transfer.
@@ -73,4 +73,14 @@ void describe("syncState persistence and corruption recovery", () => {
 		assert.equal(plan.summary.push, 1);
 		assert.equal(plan.summary.conflicts, 0);
 	});
+});
+
+
+void it("keeps valid vault filenames that are also object property names", () => {
+	const hash = "a".repeat(64);
+	const { state } = parseSyncState(
+		`{"version":1,"lastSeq":1,"vaultUuid":null,"base":{"__proto__":{"hash":"${hash}","seq":1}}}`,
+	);
+	assert.equal(state.base["__proto__"]?.hash, hash);
+	assert.equal(Object.hasOwn(state.base, "__proto__"), true);
 });

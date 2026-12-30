@@ -69,7 +69,7 @@ void describe("parseImportUri", () => {
 		);
 		assert.throws(
 			() => parseImportUri(`plainsync://import#${encodeBase64Url({ v: 1, vault: "a", device: "b", token: "ok", server_url: "ftp://bad" })}`),
-			/http:\/\/ or https:\/\//,
+			/HTTP or HTTPS base URL/,
 		);
 	});
 });

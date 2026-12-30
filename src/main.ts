@@ -20,6 +20,7 @@ export default class PlainSyncPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
+		if (this.isUnloaded) return;
 
 		this.client = new PlainSyncClient(
 			{
@@ -80,8 +81,6 @@ export default class PlainSyncPlugin extends Plugin {
 		this.registerDomEvent(window, "offline", () => {
 			this.syncEngine.handleOnlineChange(false);
 		});
-
-		await this.syncEngine.init();
 
 		this.app.workspace.onLayoutReady(() => {
 			if (this.isUnloaded) {

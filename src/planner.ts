@@ -33,7 +33,6 @@ export interface SyncAction {
 	expectedRemoteHash?: string | null;
 	conflictKind?: ConflictKind;
 	conflictPath?: string;
-	moveToTrash?: boolean;
 	matched?: boolean;
 	pruneBase?: boolean;
 }
@@ -248,6 +247,7 @@ export function planSync(
 		}
 	}
 	const collidingDirMap = findDirCaseCollisions(effectiveLiveRemotePaths);
+	const localDirCollisions = findDirCaseCollisions([...local.keys()]);
 
 	const allPaths = new Set<string>();
 	for (const p of local.keys()) allPaths.add(p);
@@ -306,7 +306,8 @@ export function planSync(
 			: (remoteEntry ? (remoteEntry.deleted ? null : remoteEntry.hash) : baseHash);
 
 		if (localHash !== null || baseHash !== null || liveRemoteHash !== null) {
-			const collision = matchDirCaseCollision(path, collidingDirMap);
+			const collision = matchDirCaseCollision(path, collidingDirMap)
+				?? matchDirCaseCollision(path, localDirCollisions);
 			if (collision) {
 				dirCaseCollisions.push(collision);
 				summary.skippedDirCollisions++;
@@ -374,7 +375,6 @@ export function planSync(
 						baseHash,
 						remoteHash: null,
 						remoteSeq,
-						moveToTrash: true,
 					});
 				} else {
 					summary.push++;

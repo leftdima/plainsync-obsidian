@@ -4,7 +4,7 @@
 	"version": "0.1.0",
 	"minAppVersion": "1.6.6",
 	"description": "Sync your vault directly with a self-hosted PlainSync folder server over HTTP.",
-	"author": "PlainSync",
-	"authorUrl": "https://github.com/plainsync",
+	"author": "leftdima",
+	"authorUrl": "https://github.com/leftdima",
 	"isDesktopOnly": false
 }

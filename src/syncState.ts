@@ -8,8 +8,8 @@ export function createEmptySyncState(): SyncState {
 		vaultId: null,
 		deviceName: null,
 		lastSeq: 0,
-		base: {},
-		hashCache: {},
+		base: Object.create(null) as Record<string, BaseEntry>,
+		hashCache: Object.create(null) as Record<string, HashCacheEntry>,
 	};
 }
 
@@ -72,6 +72,7 @@ export function parseSyncState(raw: string): ParsedSyncState {
 			vaultId,
 			deviceName,
 			lastSeq: obj.lastSeq,
+			...(obj.initialSyncPending === true ? { initialSyncPending: true } : {}),
 			base,
 			hashCache,
 		},
@@ -83,7 +84,7 @@ function parseBaseMap(raw: unknown): Record<string, BaseEntry> | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return null;
 	}
-	const out: Record<string, BaseEntry> = {};
+	const out = Object.create(null) as Record<string, BaseEntry>;
 	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
 		if (!v || typeof v !== "object" || Array.isArray(v)) {
 			return null;
@@ -105,12 +106,12 @@ function parseBaseMap(raw: unknown): Record<string, BaseEntry> | null {
 
 function parseHashCacheMap(raw: unknown): Record<string, HashCacheEntry> | null {
 	if (raw === undefined) {
-		return {};
+		return Object.create(null) as Record<string, HashCacheEntry>;
 	}
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return null;
 	}
-	const out: Record<string, HashCacheEntry> = {};
+	const out = Object.create(null) as Record<string, HashCacheEntry>;
 	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
 		if (!v || typeof v !== "object" || Array.isArray(v)) {
 			continue;

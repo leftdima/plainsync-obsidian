@@ -324,3 +324,48 @@ void describe("PlainSyncClient Local URL fallback and 60s caching", () => {
 		assert.deepEqual(calledUrls, ["http://192.168.1.10:8787/api/v1/info"]);
 	});
 });
+
+
+void it("does not send a file write to an alternate URL until its vault is verified", async () => {
+	const requests: HttpRequest[] = [];
+	const client = new PlainSyncClient(
+		{ serverUrl: "https://sync.example.com", localUrl: "http://vault.local", token: "secret-device-token" },
+		async (req) => {
+			requests.push(req);
+			if (req.url.endsWith("/info")) {
+				return jsonResp(200, {
+					protocol_version: 1, vault_uuid: req.url.startsWith("https:") ? "wrong" : "right",
+					vault_id: "vault", device: "device", seq: 0,
+				});
+			}
+			return jsonResp(503, {});
+		},
+		makeFakeClock().timers,
+	);
+	await client.getInfo();
+	const bytes = new TextEncoder().encode("note");
+	await assert.rejects(
+		client.uploadFile("note.md", bytes.buffer, sha256Hex(bytes), null),
+		(err: unknown) => err instanceof PlainSyncApiError && err.kind === "vault_mismatch",
+	);
+	assert.equal(requests.filter((req) => req.method === "PUT").length, 1);
+	assert.equal(requests.at(-1)?.url, "https://sync.example.com/api/v1/info");
+});
+
+void it("keeps bearer tokens out of transport errors and server error messages", async () => {
+	const token = "secret-device-token";
+	let failTransport = true;
+	const client = new PlainSyncClient(
+		{ serverUrl: "https://sync.example.com", localUrl: "", token },
+		async () => {
+			if (failTransport) throw new Error(`Authorization: Bearer ${token}`);
+			return jsonResp(401, { error: `Rejected ${token}` });
+		},
+		makeFakeClock().timers,
+	);
+	await assert.rejects(client.getInfo(), /Could not contact the server/);
+	failTransport = false;
+	await assert.rejects(client.getInfo(), (err: unknown) =>
+		err instanceof PlainSyncApiError && err.kind === "auth" && !err.message.includes(token),
+	);
+});

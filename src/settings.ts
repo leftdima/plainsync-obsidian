@@ -5,7 +5,6 @@ import {
 	Setting,
 	type SettingDefinitionItem,
 } from "obsidian";
-import { verifyVaultIdentity } from "./client.ts";
 import { ImportConfigModal } from "./modals.ts";
 import type PlainSyncPlugin from "./main.ts";
 import {
@@ -369,7 +368,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 			this.plugin.settings.token = imported.token;
 			await this.plugin.saveSettings();
 			this.refreshTab();
-			new Notice(`Imported config for vault "${imported.vault}" (${imported.device}).`);
+			new Notice("Connection configuration imported.");
 		}).open();
 	}
 
@@ -385,8 +384,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 		button.setDisabled(true);
 		try {
 			this.plugin.client.resetActiveUrl();
-			const info = await this.plugin.client.getInfo();
-			verifyVaultIdentity(info, this.plugin.syncEngine.getExpectedVaultUuid());
+			const info = await this.plugin.client.getInfo(this.plugin.syncEngine.getExpectedVaultUuid());
 			const activeUrl = this.plugin.client.getActiveUrl() ?? "";
 			new Notice(
 				`Connected to ${activeUrl} (vault "${info.vault_id}", device "${info.device}", seq ${info.seq}).`,
