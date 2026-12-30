@@ -1,6 +1,7 @@
 import { type App, MarkdownView, TFile, normalizePath } from "obsidian";
 import {
 	IgnoreMatcher,
+	isConflictCopyPath,
 	isHiddenPath,
 	normalizeRelPath,
 	parentDir,
@@ -20,6 +21,10 @@ export interface LocalScanResult {
 	unreadablePaths: Set<string>;
 	skippedErrors: string[];
 	cacheChanged: boolean;
+}
+
+export interface TargetedScanResult extends LocalScanResult {
+	needsFullScan: boolean;
 }
 
 export interface WritePullResult {
@@ -87,6 +92,7 @@ export class VaultFs {
 		syncHiddenFiles: boolean,
 		hashCache: Record<string, HashCacheEntry>,
 		shouldStop?: () => boolean,
+		onProgress?: (done: number, total: number) => void,
 	): Promise<LocalScanResult> {
 		const files = new Map<string, LocalFileEntry>();
 		const unreadablePaths = new Set<string>();
@@ -143,17 +149,24 @@ export class VaultFs {
 		}
 
 		// 3. Detect duplicate NFC collisions and compute SHA-256 only when mtime/size changed.
+		if (candidates.length > 0) {
+			onProgress?.(0, candidates.length);
+		}
+		let processed = 0;
 		for (const cand of candidates) {
 			if (shouldStop?.()) {
 				break;
 			}
+			processed++;
 			if (files.has(cand.nfcPath)) {
 				unreadablePaths.add(cand.nfcPath);
 				files.delete(cand.nfcPath);
 				skippedErrors.push(`${cand.nfcPath}: duplicate Unicode NFC filename on disk`);
+				onProgress?.(processed, candidates.length);
 				continue;
 			}
 			if (unreadablePaths.has(cand.nfcPath)) {
+				onProgress?.(processed, candidates.length);
 				continue;
 			}
 
@@ -167,6 +180,7 @@ export class VaultFs {
 					mtime: cand.mtime,
 					hidden: cand.hidden,
 				});
+				onProgress?.(processed, candidates.length);
 				continue;
 			}
 
@@ -193,6 +207,7 @@ export class VaultFs {
 				unreadablePaths.add(cand.nfcPath);
 				skippedErrors.push(`${cand.nfcPath}: failed to read (${errorMessage(err)})`);
 			}
+			onProgress?.(processed, candidates.length);
 		}
 
 		// 4. Prune stale cache entries for deleted files (unless scan was aborted early).
@@ -206,6 +221,239 @@ export class VaultFs {
 		}
 
 		return { files, unreadablePaths, skippedErrors, cacheChanged };
+	}
+
+	async scanTargetPaths(
+		targetPaths: ReadonlySet<string>,
+		ignoreMatcher: IgnoreMatcher,
+		syncHiddenFiles: boolean,
+		hashCache: Record<string, HashCacheEntry>,
+		shouldStop?: () => boolean,
+	): Promise<TargetedScanResult> {
+		const files = new Map<string, LocalFileEntry>();
+		const unreadablePaths = new Set<string>();
+		const skippedErrors: string[] = [];
+		let cacheChanged = false;
+		let needsFullScan = false;
+
+		let normalIndexes: { byNfc: Map<string, TFile[]>; byLower: Map<string, string[]> } | null = null;
+		const getNormalIndexes = () => {
+			if (!normalIndexes) {
+				const byNfc = new Map<string, TFile[]>();
+				const byLower = new Map<string, string[]>();
+				for (const tfile of this.app.vault.getFiles()) {
+					const nfc = normalizeRelPath(tfile.path);
+					let nfcList = byNfc.get(nfc);
+					if (!nfcList) {
+						nfcList = [];
+						byNfc.set(nfc, nfcList);
+					}
+					nfcList.push(tfile);
+					const lower = nfc.toLowerCase();
+					let lowerList = byLower.get(lower);
+					if (!lowerList) {
+						lowerList = [];
+						byLower.set(lower, lowerList);
+					}
+					lowerList.push(nfc);
+				}
+				normalIndexes = { byNfc, byLower };
+			}
+			return normalIndexes;
+		};
+
+		for (const rawTarget of targetPaths) {
+			if (shouldStop?.()) {
+				break;
+			}
+			const nfcPath = normalizeRelPath(rawTarget);
+			if (!nfcPath || ignoreMatcher.isIgnored(nfcPath)) {
+				continue;
+			}
+			const hidden = isHiddenPath(nfcPath);
+			if (!syncHiddenFiles && hidden) {
+				continue;
+			}
+			const pathErr = validateSyncPath(nfcPath);
+			if (pathErr) {
+				unreadablePaths.add(nfcPath);
+				skippedErrors.push(`${nfcPath}: ${pathErr}`);
+				continue;
+			}
+
+			if (!hidden) {
+				const found = this.app.vault.getAbstractFileByPath(normalizePath(nfcPath));
+				let matchedFile: TFile | null = null;
+				if (found instanceof TFile) {
+					const foundNfc = normalizeRelPath(found.path);
+					if (foundNfc === nfcPath) {
+						matchedFile = found;
+					} else if (!targetPaths.has(foundNfc)) {
+						needsFullScan = true;
+					}
+				} else if (found) {
+					needsFullScan = true;
+					continue;
+				}
+
+				if (!matchedFile) {
+					const indexes = getNormalIndexes();
+					const exact = indexes.byNfc.get(nfcPath);
+					if (exact && exact.length > 1) {
+						unreadablePaths.add(nfcPath);
+						skippedErrors.push(`${nfcPath}: duplicate Unicode NFC filename on disk`);
+						continue;
+					}
+					if (exact && exact.length === 1) {
+						matchedFile = exact[0];
+					} else {
+						const lowerMatches = indexes.byLower.get(nfcPath.toLowerCase());
+						if (lowerMatches?.some((p) => !targetPaths.has(p))) {
+							needsFullScan = true;
+						}
+					}
+				}
+
+				if (!matchedFile) {
+					if (Object.hasOwn(hashCache, nfcPath)) {
+						delete hashCache[nfcPath];
+						cacheChanged = true;
+					}
+					continue;
+				}
+
+				const { size, mtime } = matchedFile.stat;
+				const cached = hashCache[nfcPath];
+				if (cached && cached.mtime === mtime && cached.size === size) {
+					files.set(nfcPath, {
+						path: nfcPath,
+						rawPath: matchedFile.path,
+						hash: cached.hash,
+						size,
+						mtime,
+						hidden: false,
+					});
+					continue;
+				}
+				try {
+					const buf = await this.app.vault.readBinary(matchedFile);
+					const hash = sha256Hex(buf);
+					hashCache[nfcPath] = { hash, size, mtime };
+					cacheChanged = true;
+					files.set(nfcPath, {
+						path: nfcPath,
+						rawPath: matchedFile.path,
+						hash,
+						size,
+						mtime,
+						hidden: false,
+					});
+				} catch (err) {
+					unreadablePaths.add(nfcPath);
+					skippedErrors.push(`${nfcPath}: failed to read (${errorMessage(err)})`);
+				}
+				continue;
+			}
+
+			try {
+				const resolved = await this.resolveExactAdapterFile(nfcPath, targetPaths);
+				if (resolved.hasOtherCase) {
+					needsFullScan = true;
+				}
+				if (resolved.kind === "duplicate") {
+					unreadablePaths.add(nfcPath);
+					skippedErrors.push(`${nfcPath}: duplicate Unicode NFC filename on disk`);
+					continue;
+				}
+				if (resolved.kind === "missing") {
+					if (Object.hasOwn(hashCache, nfcPath)) {
+						delete hashCache[nfcPath];
+						cacheChanged = true;
+					}
+					continue;
+				}
+				const st = await this.app.vault.adapter.stat(resolved.rawPath);
+				if (!st || st.type !== "file") {
+					if (Object.hasOwn(hashCache, nfcPath)) {
+						delete hashCache[nfcPath];
+						cacheChanged = true;
+					}
+					continue;
+				}
+				const cached = hashCache[nfcPath];
+				if (cached && cached.mtime === st.mtime && cached.size === st.size) {
+					files.set(nfcPath, {
+						path: nfcPath,
+						rawPath: resolved.rawPath,
+						hash: cached.hash,
+						size: st.size,
+						mtime: st.mtime,
+						hidden: true,
+					});
+					continue;
+				}
+				const buf = await this.app.vault.adapter.readBinary(resolved.rawPath);
+				const hash = sha256Hex(buf);
+				hashCache[nfcPath] = { hash, size: st.size, mtime: st.mtime };
+				cacheChanged = true;
+				files.set(nfcPath, {
+					path: nfcPath,
+					rawPath: resolved.rawPath,
+					hash,
+					size: st.size,
+					mtime: st.mtime,
+					hidden: true,
+				});
+			} catch (err) {
+				needsFullScan = true;
+				unreadablePaths.add(nfcPath);
+				skippedErrors.push(`${nfcPath}: failed to read (${errorMessage(err)})`);
+			}
+		}
+
+		return { files, unreadablePaths, skippedErrors, cacheChanged, needsFullScan };
+	}
+
+	async listConflictFiles(
+		ignoreMatcher: IgnoreMatcher,
+		syncHiddenFiles: boolean,
+		extraHiddenCandidates: Iterable<string> = [],
+	): Promise<string[]> {
+		const found = new Set<string>();
+		for (const tfile of this.app.vault.getFiles()) {
+			const nfc = normalizeRelPath(tfile.path);
+			if (
+				!nfc ||
+				ignoreMatcher.isIgnored(nfc) ||
+				(!syncHiddenFiles && isHiddenPath(nfc)) ||
+				!isConflictCopyPath(nfc)
+			) {
+				continue;
+			}
+			found.add(nfc);
+		}
+		if (syncHiddenFiles) {
+			for (const raw of extraHiddenCandidates) {
+				const nfc = normalizeRelPath(raw);
+				if (
+					!nfc ||
+					!isHiddenPath(nfc) ||
+					!isConflictCopyPath(nfc) ||
+					ignoreMatcher.isIgnored(nfc) ||
+					found.has(nfc)
+				) {
+					continue;
+				}
+				try {
+					if (await this.localFileExists(nfc)) {
+						found.add(nfc);
+					}
+				} catch {
+					// Best-effort check for hidden conflict copies.
+				}
+			}
+		}
+		return Array.from(found).sort();
 	}
 
 	private async walkAdapterHiddenFiles(
@@ -307,21 +555,66 @@ export class VaultFs {
 	}
 
 	async localFileExists(path: string): Promise<boolean> {
-		if (!isHiddenPath(path)) {
-			return normalizeRelPath(this.getNormalTFile(path)?.path ?? "") === path;
+		const nfc = normalizeRelPath(path);
+		if (!isHiddenPath(nfc)) {
+			return normalizeRelPath(this.getNormalTFile(nfc)?.path ?? "") === nfc;
 		}
+		const resolved = await this.resolveExactAdapterFile(nfc);
+		return resolved.kind === "file" || resolved.kind === "duplicate";
+	}
+
+	private async resolveExactAdapterFile(
+		nfcPath: string,
+		targetPaths?: ReadonlySet<string>,
+	): Promise<
+		| { kind: "missing"; hasOtherCase: boolean }
+		| { kind: "duplicate"; hasOtherCase: boolean }
+		| { kind: "file"; rawPath: string; hasOtherCase: boolean }
+	> {
 		// An adapter stat can match the new spelling of a case-only rename.
 		const adapter = this.app.vault.adapter;
 		let dir = "";
-		const segments = path.split("/");
+		let hasOtherCase = false;
+		const segments = nfcPath.split("/");
 		for (const segment of segments.slice(0, -1)) {
-			const next = dir ? `${dir}/${segment}` : segment;
+			const nextNfc = normalizeRelPath(dir ? `${dir}/${segment}` : segment);
+			const nextLower = nextNfc.toLowerCase();
 			const listed = await adapter.list(dir);
-			const exact = listed.folders.find((entry) => normalizeRelPath(entry) === normalizeRelPath(next));
-			if (!exact) return false;
+			let exact: string | undefined;
+			for (const entry of listed.folders) {
+				const entryNfc = normalizeRelPath(entry);
+				if (entryNfc === nextNfc) {
+					exact = entry;
+				} else if (entryNfc.toLowerCase() === nextLower) {
+					hasOtherCase = true;
+				}
+			}
+			if (!exact) {
+				return { kind: "missing", hasOtherCase };
+			}
 			dir = exact;
 		}
-		return (await adapter.list(dir)).files.some((entry) => normalizeRelPath(entry) === path);
+		const listed = await adapter.list(dir);
+		const targetLower = nfcPath.toLowerCase();
+		const matches: string[] = [];
+		for (const entry of listed.files) {
+			const entryNfc = normalizeRelPath(entry);
+			if (entryNfc === nfcPath) {
+				matches.push(entry);
+			} else if (entryNfc.toLowerCase() === targetLower && !targetPaths?.has(entryNfc)) {
+				hasOtherCase = true;
+			}
+		}
+		if (listed.folders.some((entry) => normalizeRelPath(entry).toLowerCase() === targetLower)) {
+			hasOtherCase = true;
+		}
+		if (matches.length > 1) {
+			return { kind: "duplicate", hasOtherCase };
+		}
+		if (matches.length === 1) {
+			return { kind: "file", rawPath: matches[0], hasOtherCase };
+		}
+		return { kind: "missing", hasOtherCase };
 	}
 
 	async writePulledFile(

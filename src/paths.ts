@@ -335,6 +335,18 @@ export function sanitizeDeviceName(deviceName: string): string {
 	return cleaned || "device";
 }
 
+export function isConflictCopyPath(rawPath: string): boolean {
+	const nfc = normalizeRelPath(rawPath);
+	if (!nfc) {
+		return false;
+	}
+	const slashIdx = nfc.lastIndexOf("/");
+	const fileName = slashIdx >= 0 ? nfc.slice(slashIdx + 1) : nfc;
+	const dotIdx = fileName.lastIndexOf(".");
+	const stem = dotIdx > 0 ? fileName.slice(0, dotIdx) : fileName;
+	return CONFLICT_SUFFIX_RE.test(stem);
+}
+
 /**
  * Generates `Name (conflict-YYYY-MM-DD-HHmmss-<device>).ext`, stripping any prior conflict tag
  * to avoid recursive chains and adding `-2`, `-3`, ... if a case-insensitive collision exists.

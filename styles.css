@@ -102,3 +102,31 @@
 	font-family: var(--font-monospace);
 	font-size: var(--font-smaller);
 }
+
+.plainsync-preview-container {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin-bottom: 12px;
+}
+
+.plainsync-preview-details {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	padding: 6px 10px;
+}
+
+.plainsync-preview-summary {
+	cursor: pointer;
+	font-weight: var(--font-medium);
+}
+
+.plainsync-conflict-link {
+	color: var(--text-accent);
+	text-decoration: underline;
+	cursor: pointer;
+}
+
+.plainsync-settings-status-state {
+	font-weight: var(--font-semibold);
+}

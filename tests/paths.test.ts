@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
 	IgnoreMatcher,
 	buildConflictPath,
+	isConflictCopyPath,
 	isHiddenPath,
 	toNfc,
 	validateSyncPath,
@@ -147,5 +148,17 @@ void describe("buildConflictPath", () => {
 		const numberedConflict = "Notes/Plan (conflict-2026-04-14-080000-ipad-2).md";
 		const reconflicted2 = buildConflictPath(numberedConflict, "laptop", fixedDate, new Set());
 		assert.equal(reconflicted2, "Notes/Plan (conflict-2026-04-15-090507-laptop).md");
+	});
+
+	void it("detects conflict copy filenames accurately without false positives", () => {
+		assert.equal(isConflictCopyPath("Заметки/План (conflict-2026-04-15-090507-MacBook-Pro).md"), true);
+		assert.equal(isConflictCopyPath("Notes/Plan (conflict-2026-04-15-090507-laptop-2).md"), true);
+		assert.equal(isConflictCopyPath("README (conflict-2026-04-15-090507-phone_1)"), true);
+		assert.equal(isConflictCopyPath(".gitignore (conflict-2026-04-15-090507-linux)"), true);
+
+		assert.equal(isConflictCopyPath("Notes/Plan.md"), false);
+		assert.equal(isConflictCopyPath("Notes/Plan (conflict-notes).md"), false);
+		assert.equal(isConflictCopyPath("Folder (conflict-2026-04-15-090507-mac)/note.md"), false);
+		assert.equal(isConflictCopyPath(""), false);
 	});
 });

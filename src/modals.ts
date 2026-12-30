@@ -1,6 +1,11 @@
-import { type App, Modal, Setting } from "obsidian";
+import { type App, Modal, Setting, TFile, normalizePath } from "obsidian";
 import { parseImportUri } from "./importConfig.ts";
-import type { SyncPlanSummary } from "./planner.ts";
+import {
+	buildInitialSyncPreview,
+	type InitialSyncPreviewGroup,
+	type SyncPlan,
+	type SyncPlanSummary,
+} from "./planner.ts";
 import type { ImportConfig, InitialSyncMode, SyncStatusInfo } from "./types.ts";
 
 export class ImportConfigModal extends Modal {
@@ -68,8 +73,8 @@ export interface InitialSyncModalOptions {
 	vaultId: string;
 	deviceName: string;
 	recoveredFromCorruption: boolean;
-	mergeSummary: SyncPlanSummary;
-	matchServerSummary: SyncPlanSummary;
+	mergePlan: SyncPlan;
+	matchServerPlan: SyncPlan;
 	dirCollisionWarnings?: string[];
 	onResolve: (mode: InitialSyncMode | null) => void;
 }
@@ -97,6 +102,7 @@ export class InitialSyncModal extends Modal {
 
 		const modeGroup = contentEl.createDiv({ cls: "plainsync-mode-group" });
 		const summaryEl = contentEl.createDiv({ cls: "plainsync-modal-summary" });
+		const previewEl = contentEl.createDiv({ cls: "plainsync-preview-container" });
 
 		const mergeOption = this.buildModeOption(
 			modeGroup,
@@ -117,10 +123,11 @@ export class InitialSyncModal extends Modal {
 			mergeOption.radio.checked = this.selectedMode === "merge";
 			matchOption.radio.checked = this.selectedMode === "match_server";
 
-			const summary = this.selectedMode === "merge"
-				? this.opts.mergeSummary
-				: this.opts.matchServerSummary;
-			this.renderSummary(summaryEl, summary);
+			const plan = this.selectedMode === "merge"
+				? this.opts.mergePlan
+				: this.opts.matchServerPlan;
+			this.renderSummary(summaryEl, plan.summary);
+			this.renderPreview(previewEl, plan);
 		};
 
 		mergeOption.container.addEventListener("click", () => {
@@ -216,6 +223,39 @@ export class InitialSyncModal extends Modal {
 		const row = parent.createDiv({ cls: "plainsync-modal-summary-row" });
 		row.createSpan({ text: label });
 		row.createEl("strong", { text: String(count) });
+	}
+
+	private renderPreview(container: HTMLElement, plan: SyncPlan): void {
+		container.empty();
+		const preview = buildInitialSyncPreview(plan);
+		this.renderPreviewGroup(container, "Pull from server", preview.pull);
+		this.renderPreviewGroup(container, "Push to server", preview.push);
+		this.renderPreviewGroup(container, "Conflict copies", preview.conflicts);
+		this.renderPreviewGroup(container, "Move local files to trash", preview.deleteLocal);
+	}
+
+	private renderPreviewGroup(
+		parent: HTMLElement,
+		label: string,
+		group: InitialSyncPreviewGroup,
+	): void {
+		if (group.total === 0) {
+			return;
+		}
+		const details = parent.createEl("details", { cls: "plainsync-preview-details" });
+		details.createEl("summary", {
+			cls: "plainsync-preview-summary",
+			text: `${label} (${group.total})`,
+		});
+		const listEl = details.createEl("ul", { cls: "plainsync-modal-list" });
+		for (const p of group.paths) {
+			listEl.createEl("li", { text: p });
+		}
+		if (group.remaining > 0) {
+			listEl.createEl("li", {
+				text: `...and ${group.remaining} more ${group.remaining === 1 ? "file" : "files"}`,
+			});
+		}
 	}
 }
 
@@ -332,10 +372,25 @@ export class StatusDetailModal extends Modal {
 		}
 
 		if (this.status.conflicts.length > 0) {
-			new Setting(contentEl).setName("Recent conflicts").setHeading();
+			new Setting(contentEl).setName("Conflict copies").setHeading();
 			const list = contentEl.createEl("ul", { cls: "plainsync-modal-list" });
 			for (const c of this.status.conflicts) {
-				list.createEl("li", { text: c });
+				const li = list.createEl("li");
+				const file = this.app.vault.getAbstractFileByPath(normalizePath(c));
+				if (file instanceof TFile) {
+					const link = li.createEl("a", {
+						text: c,
+						cls: "plainsync-conflict-link",
+						href: "#",
+					});
+					link.addEventListener("click", (evt) => {
+						evt.preventDefault();
+						this.close();
+						void this.app.workspace.getLeaf(false).openFile(file);
+					});
+				} else {
+					li.setText(c);
+				}
 			}
 		}
 

@@ -8,11 +8,14 @@ import {
 	type WaitChangesResult,
 } from "../src/client.ts";
 import {
+	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	resolveSyncOutcome,
 	runAdaptiveTransfers,
 	runWithSilentRetry,
 	type LifecycleTimers,
+	type LifecycleTriggerOptions,
 } from "../src/syncControl.ts";
 import { SMALL_FILE_THRESHOLD_BYTES } from "../src/types.ts";
 
@@ -441,7 +444,7 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 	void it("ignores stale /wait responses after hidden/offline/unload and debounces resume", async () => {
 		const clock = makeFakeClock();
 		const waitQueue: Deferred<WaitChangesResult>[] = [];
-		const syncEvents: Array<{ afterResume?: boolean }> = [];
+		const syncEvents: LifecycleTriggerOptions[] = [];
 		let offlineCount = 0;
 
 		const ctrl = new SyncLifecycleController(
@@ -453,7 +456,7 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 					waitQueue.push(d);
 					return d.promise;
 				},
-				triggerSync: (opts) => {
+				triggerSync: (opts: LifecycleTriggerOptions) => {
 					syncEvents.push(opts);
 					ctrl.onSyncStarted();
 					ctrl.onSyncFinished();
@@ -487,13 +490,14 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 		assert.equal(syncEvents.length, 0);
 		assert.equal(waitQueue.length, 0);
 
-		// Return to foreground -> waits 800ms debounce before syncing.
+		// Return to foreground -> waits 800ms debounce before syncing without resetting activeUrl.
 		ctrl.setHidden(false);
 		clock.advance(799);
 		assert.equal(syncEvents.length, 0);
 		clock.advance(1);
 		assert.equal(syncEvents.length, 1);
 		assert.equal(syncEvents[0].afterResume, true);
+		assert.equal(syncEvents[0].resetActiveUrl, false);
 		// After sync finishes, a fresh /wait is started.
 		assert.equal(waitQueue.length, 1);
 
@@ -505,10 +509,12 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 		await flushMicrotasks();
 		assert.equal(ctrl.isInWaitFallback(), false);
 
-		// Network back online -> debounced 800ms resume sync.
+		// Network back online -> debounced 800ms resume sync WITH resetActiveUrl = true.
 		ctrl.setOnline(true);
 		clock.advance(800);
 		assert.equal(syncEvents.length, 2);
+		assert.equal(syncEvents[1].afterResume, true);
+		assert.equal(syncEvents[1].resetActiveUrl, true);
 		assert.equal(waitQueue.length, 1);
 
 		// Unload plugin -> invalidates waitGeneration and ignores late 200 response.
@@ -589,7 +595,7 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 		const clock = makeFakeClock();
 		const waitCalls: number[] = [];
 		const waitQueue: Deferred<WaitChangesResult>[] = [];
-		const syncEvents: Array<{ afterResume?: boolean }> = [];
+		const syncEvents: LifecycleTriggerOptions[] = [];
 		let hasCredentials = false;
 
 		const ctrl = new SyncLifecycleController(
@@ -653,5 +659,169 @@ void describe("SyncLifecycleController /wait loop, fallback, and generation guar
 		assert.equal(syncEvents.length, 2);
 
 		ctrl.dispose();
+	});
+
+	void it("forwards prefetched /wait ChangesResponse (including has_more) directly to triggerSync", async () => {
+		const clock = makeFakeClock();
+		const waitQueue: Deferred<WaitChangesResult>[] = [];
+		const triggered: LifecycleTriggerOptions[] = [];
+		let lastSeq = 20;
+
+		const ctrl = new SyncLifecycleController(
+			{
+				canRun: () => true,
+				getLastSeq: () => lastSeq,
+				waitChanges: () => {
+					const d = deferred<WaitChangesResult>();
+					waitQueue.push(d);
+					return d.promise;
+				},
+				triggerSync: (opts) => {
+					triggered.push(opts);
+					ctrl.onSyncStarted();
+					lastSeq = 22;
+					ctrl.onSyncFinished();
+				},
+			},
+			{ pollIntervalSeconds: 5, timers: clock.timers },
+		);
+
+		ctrl.start();
+		const payload = {
+			entries: [
+				{
+					path: "notes/a.md",
+					seq: 21,
+					hash: "a".repeat(64),
+					size: 10,
+					mtime_ns: 0,
+					deleted: false,
+				},
+			],
+			next_seq: 21,
+			has_more: true,
+		};
+		waitQueue.shift()?.resolve({ kind: "changes", response: payload });
+		await flushMicrotasks();
+
+		assert.equal(triggered.length, 1);
+		assert.deepEqual(triggered[0].prefetchedChanges, { since: 20, response: payload });
+		ctrl.dispose();
+	});
+});
+
+void describe("DirtyPathTracker targeted sync and folder fallback", () => {
+	void it("runs full scan on startup, targeted scan for file edits, falls back on folder events, and preserves dirty paths on abort", () => {
+		const tracker = new DirtyPathTracker();
+		assert.equal(tracker.needsFullScanNext(), true);
+
+		// Startup pass consumes fullScan and clears the flag.
+		const startup = tracker.consumeForPass(false);
+		assert.equal(startup.fullScan, true);
+		assert.equal(tracker.needsFullScanNext(), false);
+
+		// Regular file edits stay targeted and survive backgrounding (tracker is not cleared on hide).
+		tracker.recordFilePath("notes/a.md");
+		tracker.recordFilePath("notes/b.md");
+		const targeted = tracker.consumeForPass(false);
+		assert.equal(targeted.fullScan, false);
+		assert.deepEqual(Array.from(targeted.dirtyPaths).sort(), ["notes/a.md", "notes/b.md"]);
+
+		// Aborted targeted pass restores its dirty paths alongside any new edits made during the pass.
+		tracker.recordFilePath("notes/c.md");
+		tracker.restoreAfterAbort(targeted);
+		assert.deepEqual(
+			Array.from(tracker.getDirtyPaths()).sort(),
+			["notes/a.md", "notes/b.md", "notes/c.md"],
+		);
+		assert.equal(tracker.needsFullScanNext(), false);
+
+		// Folder event forces fallback to full scan.
+		tracker.recordFolderEvent();
+		assert.equal(tracker.needsFullScanNext(), true);
+		const afterFolder = tracker.consumeForPass(false);
+		assert.equal(afterFolder.fullScan, true);
+		assert.equal(tracker.needsFullScanNext(), false);
+
+		// Aborting a full scan restores needsFullScan so recovery still does a full scan.
+		tracker.restoreAfterAbort(afterFolder);
+		assert.equal(tracker.needsFullScanNext(), true);
+	});
+});
+
+void describe("resolveSyncOutcome conflict retention across empty runs", () => {
+	void it("keeps existing conflict copies visible on subsequent clean empty runs until deleted from vault", () => {
+		const conflictFile = "Notes/Plan (conflict-2026-05-20-143000-phone).md";
+
+		// Pass 1: conflict copy created.
+		const pass1 = resolveSyncOutcome({
+			existingConflicts: [conflictFile],
+			newConflictCount: 1,
+			skippedErrors: [],
+			dirCaseCollisionCount: 0,
+			onlyDirCollisions: false,
+			lastSeq: 10,
+			nowMs: 1000,
+			activeUrl: "https://sync.example.com",
+			vaultId: "main",
+			deviceName: "phone",
+		});
+		assert.equal(pass1.status.kind, "conflicts");
+		assert.equal(pass1.status.summary, "Conflicts (1)");
+		assert.deepEqual(pass1.status.conflicts, [conflictFile]);
+		assert.match(pass1.notice.message, /1 conflict copy/);
+
+		// Pass 2: clean empty run while conflict copy still exists -> NOT reset to Idle / [].
+		const pass2 = resolveSyncOutcome({
+			existingConflicts: [conflictFile],
+			newConflictCount: 0,
+			skippedErrors: [],
+			dirCaseCollisionCount: 0,
+			onlyDirCollisions: false,
+			lastSeq: 10,
+			nowMs: 2000,
+			activeUrl: "https://sync.example.com",
+			vaultId: "main",
+			deviceName: "phone",
+		});
+		assert.equal(pass2.status.kind, "conflicts");
+		assert.equal(pass2.status.summary, "Conflicts (1)");
+		assert.deepEqual(pass2.status.conflicts, [conflictFile]);
+		assert.match(pass2.status.detail, /1 conflict copy in vault/);
+		assert.equal(pass2.notice.message, "Synced cleanly.");
+
+		// Pass 3: skipped error alongside existing conflict copy preserves conflict list too.
+		const pass3 = resolveSyncOutcome({
+			existingConflicts: [conflictFile],
+			newConflictCount: 0,
+			skippedErrors: ["huge.bin: exceeds server file size limit (10.0 MiB)"],
+			dirCaseCollisionCount: 0,
+			onlyDirCollisions: false,
+			lastSeq: 10,
+			nowMs: 2500,
+			activeUrl: "https://sync.example.com",
+			vaultId: "main",
+			deviceName: "phone",
+		});
+		assert.equal(pass3.status.kind, "error");
+		assert.deepEqual(pass3.status.conflicts, [conflictFile]);
+
+		// Pass 4: user deleted the conflict file -> status returns to Idle with empty conflicts.
+		const pass4 = resolveSyncOutcome({
+			existingConflicts: [],
+			newConflictCount: 0,
+			skippedErrors: [],
+			dirCaseCollisionCount: 0,
+			onlyDirCollisions: false,
+			lastSeq: 11,
+			nowMs: 3000,
+			activeUrl: "https://sync.example.com",
+			vaultId: "main",
+			deviceName: "phone",
+		});
+		assert.equal(pass4.status.kind, "idle");
+		assert.equal(pass4.status.summary, "Idle");
+		assert.deepEqual(pass4.status.conflicts, []);
+		assert.equal(pass4.notice.message, "Synced cleanly.");
 	});
 });

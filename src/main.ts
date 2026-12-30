@@ -2,7 +2,7 @@ import { Plugin, requestUrl } from "obsidian";
 import { PlainSyncClient } from "./client.ts";
 import { StatusDetailModal } from "./modals.ts";
 import { PlainSyncSettingTab } from "./settings.ts";
-import { SyncEngine } from "./syncEngine.ts";
+import { SyncEngine, type UpdateSettingsOptions } from "./syncEngine.ts";
 import {
 	DEFAULT_SETTINGS,
 	type PlainSyncSettings,
@@ -16,6 +16,8 @@ export default class PlainSyncPlugin extends Plugin {
 	syncEngine!: SyncEngine;
 
 	private statusBarEl: HTMLElement | null = null;
+	private ribbonEl: HTMLElement | null = null;
+	private settingTab: PlainSyncSettingTab | null = null;
 	private isUnloaded = false;
 
 	async onload(): Promise<void> {
@@ -36,9 +38,11 @@ export default class PlainSyncPlugin extends Plugin {
 		this.statusBarEl = this.addStatusBarItem();
 		this.statusBarEl.addClass("plainsync-status");
 		this.registerDomEvent(this.statusBarEl, "click", () => {
-			new StatusDetailModal(this.app, this.syncEngine.getStatus(), () => {
-				void this.syncEngine.triggerSync({ manual: true });
-			}).open();
+			this.openStatusModal();
+		});
+
+		this.ribbonEl = this.addRibbonIcon("refresh-cw", "Show PlainSync status", () => {
+			this.openStatusModal();
 		});
 
 		this.syncEngine = new SyncEngine(
@@ -46,10 +50,18 @@ export default class PlainSyncPlugin extends Plugin {
 			this.settings,
 			this.client,
 			vaultFs,
-			(status) => this.renderStatusBar(status),
+			(status) => this.handleStatusChange(status),
 		);
 
-		this.renderStatusBar(this.syncEngine.getStatus());
+		this.handleStatusChange(this.syncEngine.getStatus());
+
+		this.addCommand({
+			id: "show-sync-status",
+			name: "Show sync status",
+			callback: () => {
+				this.openStatusModal();
+			},
+		});
 
 		this.addCommand({
 			id: "sync-now",
@@ -67,7 +79,8 @@ export default class PlainSyncPlugin extends Plugin {
 			},
 		});
 
-		this.addSettingTab(new PlainSyncSettingTab(this.app, this));
+		this.settingTab = new PlainSyncSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		this.registerDomEvent(window.document, "visibilitychange", () => {
 			this.syncEngine.handleVisibilityChange(window.document.hidden);
@@ -101,8 +114,20 @@ export default class PlainSyncPlugin extends Plugin {
 				),
 			);
 
-			this.syncEngine.start();
+			void this.syncEngine.init().then(() => {
+				if (!this.isUnloaded) {
+					this.syncEngine.start();
+				}
+			}).catch((err) => {
+				console.error("[PlainSync] Failed to initialize sync state:", err);
+			});
 		});
+	}
+
+	openStatusModal(): void {
+		new StatusDetailModal(this.app, this.syncEngine.getStatus(), () => {
+			void this.syncEngine.triggerSync({ manual: true });
+		}).open();
 	}
 
 	onunload(): void {
@@ -126,29 +151,41 @@ export default class PlainSyncPlugin extends Plugin {
 		};
 	}
 
-	async saveSettings(): Promise<void> {
+	async saveSettings(opts?: UpdateSettingsOptions): Promise<void> {
 		await this.saveData(this.settings);
 		if (this.syncEngine) {
-			this.syncEngine.updateSettings(this.settings);
+			this.syncEngine.updateSettings(this.settings, opts);
 		}
 	}
 
-	private renderStatusBar(status: SyncStatusInfo): void {
-		if (!this.statusBarEl) {
-			return;
-		}
-		this.statusBarEl.setText(`PlainSync: ${status.summary}`);
-		this.statusBarEl.setAttribute("aria-label", status.detail || status.summary);
-		this.statusBarEl.setAttribute("title", status.detail || status.summary);
-
-		this.statusBarEl.removeClass(
+	private handleStatusChange(status: SyncStatusInfo): void {
+		const statusClasses = [
 			"plainsync-status-syncing",
 			"plainsync-status-offline",
 			"plainsync-status-conflicts",
 			"plainsync-status-error",
-		);
-		if (status.kind !== "idle") {
-			this.statusBarEl.addClass(`plainsync-status-${status.kind}`);
+		];
+		const label = `PlainSync: ${status.summary}`;
+		const tooltip = status.detail || status.summary;
+
+		if (this.statusBarEl) {
+			this.statusBarEl.setText(label);
+			this.statusBarEl.setAttribute("aria-label", tooltip);
+			this.statusBarEl.setAttribute("title", tooltip);
+			this.statusBarEl.removeClass(...statusClasses);
+			if (status.kind !== "idle") {
+				this.statusBarEl.addClass(`plainsync-status-${status.kind}`);
+			}
 		}
+
+		if (this.ribbonEl) {
+			this.ribbonEl.setAttribute("aria-label", `${label} — ${tooltip}`);
+			this.ribbonEl.removeClass(...statusClasses);
+			if (status.kind !== "idle") {
+				this.ribbonEl.addClass(`plainsync-status-${status.kind}`);
+			}
+		}
+
+		this.settingTab?.updateStatus(status);
 	}
 }

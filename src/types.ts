@@ -10,9 +10,10 @@ export const WAIT_ERROR_FALLBACK_MS = 60_000;
 export const SMALL_FILE_THRESHOLD_BYTES = 5 * 1024 * 1024;
 export const DESKTOP_TRANSFER_CONCURRENCY = 6;
 export const MOBILE_TRANSFER_CONCURRENCY = 3;
-export const LOCAL_DEBOUNCE_MS = 2500;
-export const LOCAL_URL_PROBE_TIMEOUT_MS = 1500;
-export const ACTIVE_URL_TTL_MS = 60_000;
+export const LOCAL_DEBOUNCE_MS = 1000;
+export const LOCAL_URL_PROBE_TIMEOUT_MS = 600;
+export const ACTIVE_URL_TTL_MS = 300_000;
+export const INITIAL_SYNC_PREVIEW_LIMIT = 50;
 export const MASS_DELETE_THRESHOLD_PERCENT = 30;
 export const MASS_DELETE_MIN_FILES = 20;
 
@@ -39,6 +40,11 @@ export interface ChangesResponse {
 	entries: RemoteEntry[];
 	next_seq: number;
 	has_more: boolean;
+}
+
+export interface PrefetchedChanges {
+	since: number;
+	response: ChangesResponse;
 }
 
 export interface ServerErrorBody {

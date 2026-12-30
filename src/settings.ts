@@ -10,18 +10,44 @@ import type PlainSyncPlugin from "./main.ts";
 import {
 	DEFAULT_POLL_INTERVAL_SECONDS,
 	MIN_POLL_INTERVAL_SECONDS,
+	type SyncStatusInfo,
 } from "./types.ts";
 
 export class PlainSyncSettingTab extends PluginSettingTab {
 	private readonly plugin: PlainSyncPlugin;
+	private statusSetting: Setting | null = null;
 
 	constructor(app: App, plugin: PlainSyncPlugin) {
 		super(app, plugin);
 		this.plugin = plugin;
 	}
 
+	updateStatus(status: SyncStatusInfo): void {
+		if (this.statusSetting && this.statusSetting.settingEl.isConnected) {
+			this.renderStatusDescription(this.statusSetting, status);
+		}
+	}
+
+	hide(): void {
+		this.statusSetting = null;
+		super.hide();
+	}
+
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [
+			{
+				type: "group",
+				heading: "Status",
+				items: [
+					{
+						name: "Sync status",
+						desc: "",
+						render: (setting) => {
+							this.bindStatusSetting(setting);
+						},
+					},
+				],
+			},
 			{
 				type: "group",
 				heading: "Connection",
@@ -230,6 +256,9 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 
+		new Setting(containerEl).setName("Status").setHeading();
+		this.bindStatusSetting(new Setting(containerEl).setName("Sync status"));
+
 		new Setting(containerEl).setName("Connection").setHeading();
 
 		new Setting(containerEl)
@@ -357,6 +386,41 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 			);
 	}
 
+	private bindStatusSetting(setting: Setting): void {
+		this.statusSetting = setting;
+		this.renderStatusDescription(setting, this.plugin.syncEngine.getStatus());
+		setting.addButton((button) =>
+			button
+				.setButtonText("Details")
+				.onClick(() => {
+					this.plugin.openStatusModal();
+				}),
+		);
+		setting.addButton((button) =>
+			button
+				.setButtonText("Sync now")
+				.setCta()
+				.onClick(() => {
+					void this.plugin.syncEngine.triggerSync({ manual: true });
+				}),
+		);
+	}
+
+	private renderStatusDescription(setting: Setting, status: SyncStatusInfo): void {
+		const { descEl } = setting;
+		descEl.empty();
+		const stateEl = descEl.createSpan({
+			text: status.summary,
+			cls: "plainsync-settings-status-state",
+		});
+		if (status.kind !== "idle") {
+			stateEl.addClass(`plainsync-status-${status.kind}`);
+		}
+		if (status.detail) {
+			descEl.createSpan({ text: ` — ${status.detail}` });
+		}
+	}
+
 	private openImportModal(): void {
 		new ImportConfigModal(this.app, async (imported) => {
 			if (imported.serverUrl) {
@@ -366,9 +430,13 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 				this.plugin.settings.localUrl = imported.localUrl;
 			}
 			this.plugin.settings.token = imported.token;
-			await this.plugin.saveSettings();
+			await this.plugin.saveSettings({ deferInitialSync: true });
 			this.refreshTab();
-			new Notice("Connection configuration imported.");
+			new Notice(
+				this.plugin.syncEngine.isInitialSyncNeeded()
+					? "Connection configuration imported. Run sync when ready."
+					: "Connection configuration imported.",
+			);
 		}).open();
 	}
 

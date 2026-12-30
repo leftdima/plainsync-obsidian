@@ -255,6 +255,7 @@ export class PlainSyncClient {
 	private readonly pendingTimers = new Map<number, () => void>();
 	private configRevision = 0;
 	private verifiedVault: { base: string; uuid: string } | null = null;
+	private cachedInfo: { base: string; info: ServerInfo } | null = null;
 
 	constructor(
 		config: PlainSyncClientConfig,
@@ -296,6 +297,11 @@ export class PlainSyncClient {
 	resetActiveUrl(): void {
 		this.activeUrl = null;
 		this.activeUrlExpiresAt = 0;
+		this.cachedInfo = null;
+	}
+
+	invalidateInfoCache(): void {
+		this.cachedInfo = null;
 	}
 
 	cancelPending(): void {
@@ -311,15 +317,36 @@ export class PlainSyncClient {
 		return this.token ? value.replaceAll(this.token, "[redacted]") : value;
 	}
 
-	async getInfo(expectedVaultUuid: string | null = null): Promise<ServerInfo> {
+	async getInfo(
+		expectedVaultUuid: string | null = null,
+		opts: { useCache?: boolean } = {},
+	): Promise<ServerInfo> {
+		if (opts.useCache && this.cachedInfo && this.isCachedInfoValid(this.cachedInfo.base)) {
+			verifyVaultIdentity(
+				this.cachedInfo.info,
+				expectedVaultUuid ?? this.verifiedVault?.uuid ?? null,
+			);
+			return this.cachedInfo.info;
+		}
 		const revision = this.configRevision;
 		const [resp, base] = await this.sendApiRequest("/api/v1/info", { method: "GET" }, true);
 		const info = this.parseInfo(resp);
 		verifyVaultIdentity(info, expectedVaultUuid ?? this.verifiedVault?.uuid ?? null);
 		if (revision === this.configRevision) {
 			this.verifiedVault = { base, uuid: info.vault_uuid };
+			this.cachedInfo = { base, info };
 		}
 		return info;
+	}
+
+	private isCachedInfoValid(base: string): boolean {
+		if (!this.hasCredentials()) {
+			return false;
+		}
+		if (this.localUrl && this.serverUrl) {
+			return this.activeUrl === base && this.timers.now() < this.activeUrlExpiresAt;
+		}
+		return base === (this.serverUrl || this.localUrl);
 	}
 
 	private parseInfo(resp: HttpResponse): ServerInfo {
@@ -416,19 +443,23 @@ export class PlainSyncClient {
 		since: number,
 		limit = DEFAULT_CHANGES_LIMIT,
 		shouldStop?: () => boolean,
+		initialPage?: ChangesResponse,
 	): Promise<{ entries: Map<string, RemoteEntry>; nextSeq: number }> {
 		const merged = new Map<string, RemoteEntry>();
 		let cursor = since;
+		let firstPage = initialPage;
 
 		for (;;) {
 			if (shouldStop?.()) {
 				return { entries: merged, nextSeq: cursor };
 			}
-			const page = await this.getChangesPage(cursor, limit);
+			const page = firstPage ?? await this.getChangesPage(cursor, limit);
+			firstPage = undefined;
 			for (const entry of page.entries) {
-				const prev = merged.get(entry.path);
+				const path = normalizeRelPath(entry.path);
+				const prev = merged.get(path);
 				if (!prev || entry.seq >= prev.seq) {
-					merged.set(entry.path, entry);
+					merged.set(path, path === entry.path ? entry : { ...entry, path });
 				}
 			}
 
@@ -542,6 +573,8 @@ export class PlainSyncClient {
 				}));
 				verifyVaultIdentity(info, verifiedVault.uuid);
 				checkRevision();
+				this.verifiedVault = { base, uuid: info.vault_uuid };
+				this.cachedInfo = { base, info };
 			}
 			const req = {
 				url: `${base}${pathAndQuery}`,
@@ -595,6 +628,9 @@ export class PlainSyncClient {
 	}
 
 	private cacheActiveUrl(url: string): void {
+		if (this.cachedInfo && this.cachedInfo.base !== url) {
+			this.cachedInfo = null;
+		}
 		this.activeUrl = url;
 		this.activeUrlExpiresAt = this.timers.now() + this.activeUrlTtlMs;
 	}
@@ -610,6 +646,7 @@ export class PlainSyncClient {
 		try {
 			return await this.transport(req);
 		} catch {
+			this.cachedInfo = null;
 			throw new PlainSyncApiError("network", "Could not contact the server.");
 		}
 	}
@@ -644,12 +681,14 @@ export class PlainSyncClient {
 		const msg = body.error ? this.redact(body.error) : `HTTP ${resp.status}`;
 
 		if (resp.status === 401) {
+			this.cachedInfo = null;
 			throw new PlainSyncApiError("auth", `Authentication failed: ${msg}`, {
 				status: resp.status,
 				code: body.code ?? "unauthorized",
 			});
 		}
 		if (resp.status === 429) {
+			this.cachedInfo = null;
 			throw new PlainSyncApiError("rate_limited", `Rate limited: ${msg}`, {
 				status: resp.status,
 				code: body.code ?? "rate_limited",
@@ -690,6 +729,7 @@ export class PlainSyncClient {
 				code: body.code ?? "bad_request",
 			});
 		}
+		this.cachedInfo = null;
 		throw new PlainSyncApiError("server", `Server error (${resp.status}): ${msg}`, {
 			status: resp.status,
 			code: body.code ?? "server_error",

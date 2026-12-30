@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	buildInitialSyncPreview,
+	expandTargetedPaths,
 	formatDirCaseCollisionWarnings,
+	hasDirCaseCollisionRisk,
 	isMassDeleteTriggered,
 	planSync,
 } from "../src/planner.ts";
@@ -459,5 +462,207 @@ void describe("parent directory case collision protection", () => {
 		const idxDelRemoteDir = plan.actions.findIndex((a) => a.type === "delete_remote" && a.path === "Local-Dir/y.md");
 		const idxPushDir = plan.actions.findIndex((a) => a.type === "push" && a.path === "local-dir/y.md");
 		assert.ok(idxDelRemoteDir >= 0 && idxPushDir > idxDelRemoteDir);
+	});
+});
+
+void describe("targeted sync helpers, mass-delete fuse, and initial sync preview", () => {
+	void it("expands dirty and remote paths with case-insensitive pairs and file/folder prefixes from base", () => {
+		const fullBase = new Map<string, BaseEntry>([
+			["note.md", { hash: H1, seq: 1 }],
+			["untouched.md", { hash: H1, seq: 2 }],
+			["docs", { hash: H1, seq: 3 }],
+			["archive/old.md", { hash: H1, seq: 4 }],
+		]);
+		const dirtyPaths = new Set<string>(["Note.md", "docs/child.md"]);
+		const remoteChanges = new Map<string, RemoteEntry>([
+			["archive", remoteLive("archive", H2, 5)],
+		]);
+
+		const targets = expandTargetedPaths(dirtyPaths, remoteChanges, fullBase);
+		assert.deepEqual(
+			Array.from(targets).sort(),
+			["Note.md", "archive", "archive/old.md", "docs", "docs/child.md", "note.md"],
+		);
+		assert.equal(targets.has("untouched.md"), false);
+	});
+
+	void it("detects directory case collision risk across base, remote changes, and dirty paths", () => {
+		const fullBase = new Map<string, BaseEntry>([
+			["Документы/a.md", { hash: H1, seq: 1 }],
+			["notes/keep.md", { hash: H2, seq: 2 }],
+		]);
+
+		// Normal edit/pull without folder casing conflict -> safe for targeted sync.
+		assert.equal(
+			hasDirCaseCollisionRisk(
+				fullBase,
+				new Map([["notes/added.md", remoteLive("notes/added.md", H3, 3)]]),
+				new Set(["notes/keep.md"]),
+			),
+			false,
+		);
+
+		// Incoming remote file in differently-cased folder -> must fall back to full scan.
+		assert.equal(
+			hasDirCaseCollisionRisk(
+				fullBase,
+				new Map([["документы/b.md", remoteLive("документы/b.md", H3, 3)]]),
+				new Set(),
+			),
+			true,
+		);
+
+		// Local dirty file in differently-cased folder -> must fall back to full scan.
+		assert.equal(
+			hasDirCaseCollisionRisk(fullBase, new Map(), new Set(["документы/local.md"])),
+			true,
+		);
+
+		// Clean whole-folder rename where old folder is fully tombstoned -> no collision risk.
+		const singleFolderBase = new Map<string, BaseEntry>([["docs/x.md", { hash: H1, seq: 1 }]]);
+		assert.equal(
+			hasDirCaseCollisionRisk(
+				singleFolderBase,
+				new Map([
+					["docs/x.md", remoteDeleted("docs/x.md", 2)],
+					["Docs/x.md", remoteLive("Docs/x.md", H1, 3)],
+				]),
+				new Set(),
+			),
+			false,
+		);
+
+		// Partial folder rename while another file remains in old casing -> collision risk!
+		const multiFolderBase = new Map<string, BaseEntry>([
+			["docs/x.md", { hash: H1, seq: 1 }],
+			["docs/y.md", { hash: H2, seq: 2 }],
+		]);
+		assert.equal(
+			hasDirCaseCollisionRisk(
+				multiFolderBase,
+				new Map([
+					["docs/x.md", remoteDeleted("docs/x.md", 3)],
+					["Docs/x.md", remoteLive("Docs/x.md", H1, 4)],
+				]),
+				new Set(),
+			),
+			true,
+		);
+	});
+
+	void it("evaluates targeted mass-delete fuse relative to fullBase.size and avoids conflict name collisions against fullBase", () => {
+		const fullBase = new Map<string, BaseEntry>();
+		for (let i = 0; i < 100; i++) {
+			fullBase.set(`f${i}.md`, { hash: H1, seq: i + 1 });
+		}
+		const existingConflict = "Notes/Doc (conflict-2026-05-20-143000-phone).md";
+		fullBase.set("Notes/Doc.md", { hash: H1, seq: 101 });
+		fullBase.set(existingConflict, { hash: H1, seq: 102 });
+
+		// Targeted run: remote deletes 25 files out of 102 total -> 24.5% < 30% -> NO false trigger!
+		const local25 = new Map<string, { hash: string }>();
+		const base25 = new Map<string, BaseEntry>();
+		const remote25 = new Map<string, RemoteEntry>();
+		for (let i = 0; i < 25; i++) {
+			const p = `f${i}.md`;
+			local25.set(p, { hash: H1 });
+			base25.set(p, { hash: H1, seq: i + 1 });
+			remote25.set(p, remoteDeleted(p, 200 + i));
+		}
+		const plan25 = planSync(local25, base25, remote25, {
+			isInitialSync: false,
+			massDeleteTotalCount: fullBase.size,
+			existingPaths: fullBase.keys(),
+		});
+		assert.equal(plan25.remoteDeleteLocalCount, 25);
+		assert.equal(plan25.massDeleteTriggered, false);
+
+		// Targeted run: remote deletes 35 files out of 102 total -> 34.3% >= 30% -> MUST trigger!
+		const local35 = new Map(local25);
+		const base35 = new Map(base25);
+		const remote35 = new Map(remote25);
+		for (let i = 25; i < 35; i++) {
+			const p = `f${i}.md`;
+			local35.set(p, { hash: H1 });
+			base35.set(p, { hash: H1, seq: i + 1 });
+			remote35.set(p, remoteDeleted(p, 200 + i));
+		}
+		const plan35 = planSync(local35, base35, remote35, {
+			isInitialSync: false,
+			massDeleteTotalCount: fullBase.size,
+			existingPaths: fullBase.keys(),
+		});
+		assert.equal(plan35.remoteDeleteLocalCount, 35);
+		assert.equal(plan35.massDeleteTriggered, true);
+
+		// Targeted conflict avoids colliding with untouched conflict copy present in fullBase.
+		const conflictPlan = planSync(
+			new Map([["Notes/Doc.md", { hash: H2 }]]),
+			new Map([["Notes/Doc.md", { hash: H1, seq: 101 }]]),
+			new Map([["Notes/Doc.md", remoteLive("Notes/Doc.md", H3, 300)]]),
+			{
+				isInitialSync: false,
+				deviceName: "phone",
+				now: FIXED_NOW,
+				massDeleteTotalCount: fullBase.size,
+				existingPaths: fullBase.keys(),
+			},
+		);
+		assert.equal(
+			conflictPlan.actions[0].conflictPath,
+			"Notes/Doc (conflict-2026-05-20-143000-phone-2).md",
+		);
+	});
+
+	void it("builds capped initial sync path previews per category", () => {
+		const local = new Map<string, { hash: string }>();
+		const remote = new Map<string, RemoteEntry>();
+		for (let i = 0; i < 5; i++) {
+			local.set(`local-${i}.md`, { hash: H1 });
+			remote.set(`remote-${i}.md`, remoteLive(`remote-${i}.md`, H2, i + 1));
+		}
+		local.set("both.md", { hash: H1 });
+		remote.set("both.md", remoteLive("both.md", H3, 20));
+
+		const mergePlan = planSync(local, {}, remote, {
+			isInitialSync: true,
+			initialMode: "merge",
+			deviceName: "phone",
+			now: FIXED_NOW,
+		});
+		const mergePreview = buildInitialSyncPreview(mergePlan, 3);
+		assert.deepEqual(mergePreview.push, {
+			paths: ["local-0.md", "local-1.md", "local-2.md"],
+			total: 5,
+			remaining: 2,
+		});
+		assert.deepEqual(mergePreview.pull, {
+			paths: ["remote-0.md", "remote-1.md", "remote-2.md"],
+			total: 5,
+			remaining: 2,
+		});
+		assert.deepEqual(mergePreview.conflicts, {
+			paths: ["both.md"],
+			total: 1,
+			remaining: 0,
+		});
+		assert.equal(mergePreview.deleteLocal.total, 0);
+
+		const matchPlan = planSync(local, {}, remote, {
+			isInitialSync: true,
+			initialMode: "match_server",
+			deviceName: "phone",
+			now: FIXED_NOW,
+		});
+		const matchPreview = buildInitialSyncPreview(matchPlan, 3);
+		assert.equal(matchPreview.push.total, 0);
+		assert.equal(matchPreview.conflicts.total, 0);
+		assert.deepEqual(matchPreview.deleteLocal, {
+			paths: ["local-0.md", "local-1.md", "local-2.md"],
+			total: 5,
+			remaining: 2,
+		});
+		assert.equal(matchPreview.pull.total, 6);
+		assert.equal(matchPreview.pull.remaining, 3);
 	});
 });

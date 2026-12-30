@@ -1,4 +1,4 @@
-import { type App, type Modal, Notice, Platform, TAbstractFile } from "obsidian";
+import { type App, type Modal, Notice, Platform, TAbstractFile, TFolder } from "obsidian";
 import {
 	PlainSyncApiError,
 	PlainSyncClient,
@@ -12,7 +12,9 @@ import {
 	normalizeRelPath,
 } from "./paths.ts";
 import {
+	expandTargetedPaths,
 	formatDirCaseCollisionWarnings,
+	hasDirCaseCollisionRisk,
 	isMassDeleteTriggered,
 	planSync,
 	type SyncAction,
@@ -20,26 +22,37 @@ import {
 } from "./planner.ts";
 import { sha256Hex } from "./sha256.ts";
 import {
+	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	resolveSyncOutcome,
 	runAdaptiveTransfers,
 	runWithSilentRetry,
+	type DirtyScanSnapshot,
 } from "./syncControl.ts";
 import { createEmptySyncState } from "./syncState.ts";
 import {
 	LOCAL_DEBOUNCE_MS,
+	type BaseEntry,
 	type InitialSyncMode,
 	type LocalFileEntry,
 	type PlainSyncSettings,
+	type PrefetchedChanges,
 	type SyncState,
 	type SyncStatusInfo,
 } from "./types.ts";
-import { VaultFs } from "./vaultFs.ts";
+import { type LocalScanResult, VaultFs } from "./vaultFs.ts";
 
 export interface TriggerSyncOptions {
 	manual?: boolean;
 	fullRescan?: boolean;
 	afterResume?: boolean;
+	resetActiveUrl?: boolean;
+	prefetchedChanges?: PrefetchedChanges;
+}
+
+export interface UpdateSettingsOptions {
+	deferInitialSync?: boolean;
 }
 
 function errorMessage(err: unknown): string {
@@ -61,7 +74,9 @@ export class SyncEngine {
 	private unloaded = false;
 	private syncing = false;
 	private rerunRequested = false;
+	private rerunManual = false;
 	private rerunFullRescan = false;
+	private rerunResetActiveUrl = false;
 	private retryLater = false;
 	private configRevision = 0;
 	private awaitingUserAction = false;
@@ -69,6 +84,10 @@ export class SyncEngine {
 
 	private debounceTimer: number | null = null;
 	private activeModal: Modal | null = null;
+	private progressNotice: Notice | null = null;
+	private lastProgressUpdateAt = 0;
+	private lastProgressMessage = "";
+	private readonly dirtyTracker = new DirtyPathTracker();
 	private readonly lifecycle: SyncLifecycleController;
 	private readonly retryTimers = new Map<number, () => void>();
 	private persistPromise: Promise<void> | null = null;
@@ -111,8 +130,13 @@ export class SyncEngine {
 					this.client.hasCredentials(),
 				getLastSeq: () => this.state.lastSeq,
 				waitChanges: (since, timeoutSecs) => this.client.waitChanges(since, timeoutSecs),
-				triggerSync: ({ afterResume }) => {
-					void this.triggerSync({ manual: false, afterResume });
+				triggerSync: ({ afterResume, resetActiveUrl, prefetchedChanges }) => {
+					void this.triggerSync({
+						manual: false,
+						afterResume,
+						resetActiveUrl,
+						prefetchedChanges,
+					});
 				},
 				onOffline: () => {
 					if (!this.hardBlockedReason) {
@@ -125,6 +149,12 @@ export class SyncEngine {
 					}
 				},
 				onWaitFallback: (reason, err) => {
+					if (reason === "error") {
+						this.client.invalidateInfoCache();
+						if (isTransientNetworkError(err)) {
+							this.client.resetActiveUrl();
+						}
+					}
 					this.debug("Falling back from /wait to interval polling:", reason, err ?? "");
 				},
 			},
@@ -145,15 +175,26 @@ export class SyncEngine {
 		this.state = loaded.state;
 		this.recoveredFromCorruption = loaded.recoveredFromCorruption;
 		this.stateLoaded = true;
+		const existingConflicts = await this.vaultFs.listConflictFiles(
+			this.ignoreMatcher,
+			this.settings.syncHiddenFiles,
+			Object.keys(this.state.base),
+		);
+		if (this.unloaded) return;
 		this.updateStatus({
+			kind: existingConflicts.length > 0 ? "conflicts" : "idle",
+			summary: existingConflicts.length > 0 ? `Conflicts (${existingConflicts.length})` : "Idle",
 			vaultId: this.state.vaultId,
 			deviceName: this.state.deviceName,
 			lastSeq: this.state.lastSeq,
+			conflicts: existingConflicts,
 			detail: this.recoveredFromCorruption
 				? "Recovered from damaged sync state; ready to reconcile."
-				: this.client.hasCredentials()
-					? "Ready."
-					: "Configure server URL and token in settings.",
+				: existingConflicts.length > 0
+					? `${existingConflicts.length} conflict ${existingConflicts.length === 1 ? "copy" : "copies"} in vault.`
+					: this.client.hasCredentials()
+						? "Ready."
+						: "Configure server URL and token in settings.",
 		});
 	}
 
@@ -175,14 +216,29 @@ export class SyncEngine {
 		return this.state.vaultUuid;
 	}
 
-	updateSettings(settings: PlainSyncSettings): void {
+	isInitialSyncNeeded(): boolean {
+		return (
+			this.state.initialSyncPending === true ||
+			(this.state.lastSeq === 0 && Object.keys(this.state.base).length === 0)
+		);
+	}
+
+	updateSettings(settings: PlainSyncSettings, opts: UpdateSettingsOptions = {}): void {
 		const rescan =
 			settings.syncHiddenFiles !== this.settings.syncHiddenFiles ||
 			JSON.stringify(settings.ignorePatterns) !== JSON.stringify(this.settings.ignorePatterns);
+		const connectionChanged =
+			settings.serverUrl !== this.settings.serverUrl ||
+			settings.localUrl !== this.settings.localUrl ||
+			settings.token !== this.settings.token;
 		this.configRevision++;
 		this.cancelPendingRetryTimers();
 		this.activeModal?.close();
+		this.hideProgressNotice();
 		this.rerunFullRescan ||= rescan;
+		if (rescan || connectionChanged) {
+			this.dirtyTracker.markFullScanNeeded();
+		}
 		this.settings = { ...settings };
 		this.ignoreMatcher = new IgnoreMatcher(this.vaultFs.configDir, settings.ignorePatterns);
 		this.client.updateConfig({
@@ -190,9 +246,26 @@ export class SyncEngine {
 			localUrl: settings.localUrl,
 			token: settings.token,
 		});
-		this.awaitingUserAction = false;
+		this.client.invalidateInfoCache();
 		this.hardBlockedReason = null;
 		this.lifecycle.updatePollInterval(settings.pollIntervalSeconds);
+
+		const deferInitial =
+			this.client.hasCredentials() &&
+			(!this.stateLoaded || this.isInitialSyncNeeded()) &&
+			(Boolean(opts.deferInitialSync) || this.awaitingUserAction);
+		if (deferInitial) {
+			this.awaitingUserAction = true;
+			this.updateStatus({
+				kind: this.status.conflicts.length > 0 ? "conflicts" : "idle",
+				summary: this.status.conflicts.length > 0 ? `Conflicts (${this.status.conflicts.length})` : "Idle",
+				detail: "Configuration imported. Run sync when ready.",
+				activeUrl: this.client.getActiveUrl(),
+			});
+			return;
+		}
+
+		this.awaitingUserAction = false;
 		if (this.stateLoaded) {
 			if (this.syncing && this.client.hasCredentials()) {
 				this.rerunRequested = true;
@@ -211,6 +284,7 @@ export class SyncEngine {
 		}
 		if (hidden) {
 			this.activeModal?.close();
+			this.hideProgressNotice();
 			this.cancelPendingRetryTimers();
 			if (!this.syncing) this.client.cancelPending();
 		}
@@ -221,12 +295,16 @@ export class SyncEngine {
 		if (this.unloaded) {
 			return;
 		}
+		if (online) {
+			this.client.resetActiveUrl();
+		}
 		if (!online && this.debounceTimer !== null) {
 			window.clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
 		}
 		if (!online) {
 			this.activeModal?.close();
+			this.hideProgressNotice();
 			this.cancelPendingRetryTimers();
 			if (!this.syncing) this.client.cancelPending();
 		}
@@ -238,6 +316,26 @@ export class SyncEngine {
 			return;
 		}
 		const affectedPaths = oldPath ? [file.path, oldPath] : [file.path];
+		if (file instanceof TFolder) {
+			let relevant = false;
+			for (const rawPath of affectedPaths) {
+				const nfc = normalizeRelPath(rawPath);
+				if (!nfc || this.ignoreMatcher.isDirIgnored(nfc)) {
+					continue;
+				}
+				if (!this.settings.syncHiddenFiles && isHiddenPath(nfc)) {
+					continue;
+				}
+				relevant = true;
+			}
+			if (!relevant) {
+				return;
+			}
+			this.dirtyTracker.recordFolderEvent();
+			this.scheduleDebouncedSync();
+			return;
+		}
+
 		let relevant = false;
 		for (const rawPath of affectedPaths) {
 			const nfc = normalizeRelPath(rawPath);
@@ -248,6 +346,7 @@ export class SyncEngine {
 				continue;
 			}
 			delete this.state.hashCache[nfc];
+			this.dirtyTracker.recordFilePath(nfc);
 			relevant = true;
 		}
 		if (!relevant) {
@@ -285,7 +384,7 @@ export class SyncEngine {
 		if (this.unloaded) {
 			return;
 		}
-		if (!opts.manual && this.lifecycle.isPaused()) {
+		if (!opts.manual && (this.lifecycle.isPaused() || this.awaitingUserAction || this.hardBlockedReason)) {
 			return;
 		}
 		if (!this.stateLoaded) {
@@ -320,8 +419,14 @@ export class SyncEngine {
 
 		if (this.syncing) {
 			this.rerunRequested = true;
+			if (opts.manual) {
+				this.rerunManual = true;
+			}
 			if (opts.fullRescan) {
 				this.rerunFullRescan = true;
+			}
+			if (opts.resetActiveUrl) {
+				this.rerunResetActiveUrl = true;
 			}
 			return;
 		}
@@ -331,27 +436,39 @@ export class SyncEngine {
 		let nextManual = Boolean(opts.manual);
 		let nextFullRescan = Boolean(opts.fullRescan) || this.rerunFullRescan;
 		let nextAfterResume = Boolean(opts.afterResume);
+		let nextResetActiveUrl = Boolean(opts.resetActiveUrl) || this.rerunResetActiveUrl;
+		let nextPrefetched = opts.prefetchedChanges;
 
 		try {
 			for (;;) {
 				this.rerunRequested = false;
+				this.rerunManual = false;
 				this.rerunFullRescan = false;
+				this.rerunResetActiveUrl = false;
 				this.retryLater = false;
 
-				await this.runSinglePassWithRetry(nextManual, nextFullRescan, nextAfterResume);
+				await this.runSinglePassWithRetry(
+					nextManual,
+					nextFullRescan,
+					nextAfterResume,
+					nextResetActiveUrl,
+					nextPrefetched,
+				);
 
 				if (
 					this.unloaded ||
 					!this.rerunRequested ||
 					this.awaitingUserAction ||
 					this.hardBlockedReason ||
-					this.lifecycle.isPaused()
+					(!this.rerunManual && this.lifecycle.isPaused())
 				) {
 					break;
 				}
-				nextManual = false;
+				nextManual = this.rerunManual;
 				nextFullRescan = this.rerunFullRescan;
 				nextAfterResume = false;
+				nextResetActiveUrl = this.rerunResetActiveUrl;
+				nextPrefetched = undefined;
 			}
 		} finally {
 			this.syncing = false;
@@ -365,6 +482,7 @@ export class SyncEngine {
 		this.unloaded = true;
 		this.lifecycle.dispose();
 		this.cancelPendingRetryTimers();
+		this.hideProgressNotice();
 		if (this.debounceTimer !== null) {
 			window.clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
@@ -388,18 +506,25 @@ export class SyncEngine {
 		manual: boolean,
 		fullRescan: boolean,
 		afterResume: boolean,
+		resetActiveUrl: boolean,
+		prefetchedChanges?: PrefetchedChanges,
 	): Promise<void> {
 		const allowSilentRetry = !manual || afterResume;
 		const revision = this.configRevision;
+		const showErrorNotice = manual || this.isInitialSyncNeeded();
 		let firstAttempt = true;
 
 		try {
 			if (allowSilentRetry) {
 				await runWithSilentRetry(
 					async () => {
-						const resetUrl = firstAttempt ? afterResume : true;
+						const resetUrl = firstAttempt ? resetActiveUrl : true;
+						const prefetched = firstAttempt ? prefetchedChanges : undefined;
+						if (!firstAttempt) {
+							this.client.invalidateInfoCache();
+						}
 						firstAttempt = false;
-						await this.runSinglePass(manual, fullRescan, resetUrl);
+						await this.runSinglePass(manual, fullRescan, afterResume, resetUrl, prefetched);
 					},
 					{
 						shouldRetry: isTransientNetworkError,
@@ -421,44 +546,59 @@ export class SyncEngine {
 					},
 				);
 			} else {
-				await this.runSinglePass(manual, fullRescan, afterResume);
+				await this.runSinglePass(manual, fullRescan, afterResume, resetActiveUrl, prefetchedChanges);
 			}
 		} catch (err) {
 			if (this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused())) {
 				return;
 			}
+			this.client.invalidateInfoCache();
+			if (isTransientNetworkError(err)) {
+				this.client.resetActiveUrl();
+			}
+			this.dirtyTracker.markFullScanNeeded();
 			this.retryLater = true;
-			this.handleSyncError(err, manual);
+			this.handleSyncError(err, showErrorNotice);
 		}
 	}
 
 	private async runSinglePass(
 		manual: boolean,
 		fullRescan: boolean,
+		afterResume: boolean,
 		resetUrlBeforeProbe: boolean,
+		prefetchedChanges?: PrefetchedChanges,
 	): Promise<void> {
-		this.updateStatus({
-			kind: "syncing",
-			summary: "Syncing",
-			detail: fullRescan ? "Running full rescan..." : "Checking server...",
-		});
-
+		const isInitialSync = this.isInitialSyncNeeded();
+		const showProgress = manual || isInitialSync;
 		const revision = this.configRevision;
 		const shouldStop = () => this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused());
 		const skippedErrors: string[] = [];
 		const conflicts: string[] = [];
 		let stateDirty = this.persistFailed;
+		let dirtySnapshot: DirtyScanSnapshot | null = null;
+		let usedFullScan = false;
+		let passCompleted = false;
 
-		if (fullRescan || resetUrlBeforeProbe) {
-			this.client.resetActiveUrl();
-		}
-		if (fullRescan) {
-			this.state.hashCache = createEmptySyncState().hashCache;
-			stateDirty = true;
-		}
+		this.reportProgress(
+			showProgress,
+			fullRescan ? "Running full rescan..." : "Connecting to server...",
+			true,
+		);
 
-			// 1. Verify server reachability, protocol_version, and vault_uuid.
-			const info = await this.client.getInfo(this.state.vaultUuid);
+		try {
+			if (fullRescan || resetUrlBeforeProbe) {
+				this.client.resetActiveUrl();
+			}
+			if (fullRescan) {
+				this.state.hashCache = createEmptySyncState().hashCache;
+				stateDirty = true;
+			}
+
+			// 1. Verify server reachability, protocol_version, and vault_uuid (cached per session).
+			const info = await this.client.getInfo(this.state.vaultUuid, {
+				useCache: !isInitialSync && !fullRescan,
+			});
 			if (shouldStop()) return;
 
 			if (this.state.vaultUuid === null) {
@@ -476,11 +616,19 @@ export class SyncEngine {
 
 			this.hardBlockedReason = null;
 
-			// 2. Fetch paginated remote delta (or full manifest for initial sync / full rescan).
-			const isInitialSync = this.state.initialSyncPending === true ||
-				(this.state.lastSeq === 0 && Object.keys(this.state.base).length === 0);
+			// 2. Fetch paginated remote delta (reusing /wait payload when available).
 			const since = (isInitialSync || fullRescan) ? 0 : this.state.lastSeq;
-			const changes = await this.client.getAllChanges(since, undefined, shouldStop);
+			const initialPage =
+				!isInitialSync &&
+				!fullRescan &&
+				prefetchedChanges &&
+				prefetchedChanges.since === since
+					? prefetchedChanges.response
+					: undefined;
+			if (!initialPage || initialPage.has_more) {
+				this.reportProgress(showProgress, "Fetching remote changes...", true);
+			}
+			const changes = await this.client.getAllChanges(since, undefined, shouldStop, initialPage);
 			if (shouldStop()) return;
 
 			// Filter out remote paths that are ignored locally or hidden when hidden sync is disabled.
@@ -493,17 +641,86 @@ export class SyncEngine {
 				}
 			}
 
-			// 3. Scan local files (reusing hashCache unless mtime or size changed).
-			const base = new Map(Object.entries(this.state.base).filter(([path]) =>
-				!this.ignoreMatcher.isIgnored(path) && (this.settings.syncHiddenFiles || !isHiddenPath(path)),
-			));
-			const scan = await this.vaultFs.scanLocalFiles(
-				this.ignoreMatcher,
-				this.settings.syncHiddenFiles,
-				this.state.hashCache,
-				shouldStop,
+			// 3. Scan local files: targeted for ordinary incremental runs, full when required.
+			const fullBase = new Map<string, BaseEntry>(
+				Object.entries(this.state.base).filter(([path]) =>
+					!this.ignoreMatcher.isIgnored(path) && (this.settings.syncHiddenFiles || !isHiddenPath(path)),
+				),
 			);
-			if (shouldStop()) return;
+			const forceFull =
+				isInitialSync ||
+				manual ||
+				fullRescan ||
+				afterResume ||
+				this.recoveredFromCorruption;
+			dirtySnapshot = this.dirtyTracker.consumeForPass(forceFull);
+			usedFullScan =
+				dirtySnapshot.fullScan ||
+				hasDirCaseCollisionRisk(fullBase, changes.entries, dirtySnapshot.dirtyPaths);
+
+			let scan: LocalScanResult = {
+				files: new Map(),
+				unreadablePaths: new Set(),
+				skippedErrors: [],
+				cacheChanged: false,
+			};
+			let planBase: Map<string, BaseEntry> = fullBase;
+			let isTargeted = false;
+
+			if (!usedFullScan) {
+				const targetPaths = expandTargetedPaths(
+					dirtySnapshot.dirtyPaths,
+					changes.entries,
+					fullBase,
+				);
+				if (targetPaths.size === 0) {
+					planBase = new Map();
+					isTargeted = true;
+				} else {
+					const targetedScan = await this.vaultFs.scanTargetPaths(
+						targetPaths,
+						this.ignoreMatcher,
+						this.settings.syncHiddenFiles,
+						this.state.hashCache,
+						shouldStop,
+					);
+					if (shouldStop()) return;
+					if (targetedScan.cacheChanged) {
+						stateDirty = true;
+					}
+					if (targetedScan.needsFullScan) {
+						usedFullScan = true;
+					} else {
+						scan = targetedScan;
+						planBase = new Map();
+						for (const p of targetPaths) {
+							const entry = fullBase.get(p);
+							if (entry) {
+								planBase.set(p, entry);
+							}
+						}
+						isTargeted = true;
+					}
+				}
+			}
+
+			if (usedFullScan) {
+				this.reportProgress(showProgress, "Scanning local files...", true);
+				scan = await this.vaultFs.scanLocalFiles(
+					this.ignoreMatcher,
+					this.settings.syncHiddenFiles,
+					this.state.hashCache,
+					shouldStop,
+					(done, total) => {
+						this.reportProgress(
+							showProgress,
+							`Scanning local files (${done}/${total})...`,
+							done === 0 || done === total,
+						);
+					},
+				);
+				if (shouldStop()) return;
+			}
 
 			if (scan.cacheChanged) {
 				stateDirty = true;
@@ -517,7 +734,7 @@ export class SyncEngine {
 			// 4. Plan sync (with initial confirmation modal if connecting to a non-empty local vault).
 			if (isInitialSync) {
 				if (scan.files.size === 0) {
-					plan = planSync(scan.files, base, changes.entries, {
+					plan = planSync(scan.files, fullBase, changes.entries, {
 						isInitialSync: true,
 						initialMode: "merge",
 						deviceName,
@@ -525,14 +742,14 @@ export class SyncEngine {
 						unreadablePaths: scan.unreadablePaths,
 					});
 				} else {
-					const mergePlan = planSync(scan.files, base, changes.entries, {
+					const mergePlan = planSync(scan.files, fullBase, changes.entries, {
 						isInitialSync: true,
 						initialMode: "merge",
 						deviceName,
 						now,
 						unreadablePaths: scan.unreadablePaths,
 					});
-					const matchPlan = planSync(scan.files, base, changes.entries, {
+					const matchPlan = planSync(scan.files, fullBase, changes.entries, {
 						isInitialSync: true,
 						initialMode: "match_server",
 						deviceName,
@@ -540,6 +757,7 @@ export class SyncEngine {
 						unreadablePaths: scan.unreadablePaths,
 					});
 
+					this.hideProgressNotice();
 					const chosenMode = await this.askInitialSyncMode(
 						info.vault_id,
 						deviceName,
@@ -553,9 +771,11 @@ export class SyncEngine {
 							await this.persistState();
 						}
 						this.updateStatus({
-							kind: "idle",
-							summary: "Idle",
-							detail: "Initial sync cancelled. Run Sync now when ready.",
+							kind: this.status.conflicts.length > 0 ? "conflicts" : "idle",
+							summary: this.status.conflicts.length > 0
+								? `Conflicts (${this.status.conflicts.length})`
+								: "Idle",
+							detail: "Initial sync cancelled. Run sync when ready.",
 							activeUrl: this.client.getActiveUrl(),
 							vaultId: info.vault_id,
 							deviceName,
@@ -570,24 +790,40 @@ export class SyncEngine {
 					}
 				}
 			} else {
-				plan = planSync(scan.files, base, changes.entries, {
+				plan = planSync(scan.files, planBase, changes.entries, {
 					isInitialSync: false,
 					deviceName,
 					now,
 					unreadablePaths: scan.unreadablePaths,
+					...(isTargeted
+						? {
+							massDeleteTotalCount: fullBase.size,
+							existingPaths: fullBase.keys(),
+						}
+						: {}),
 				});
 			}
 
-			// 5. Confirm bulk deletions in either direction.
+			// 5. Confirm bulk deletions in either direction (always relative to full vault size).
+			const localTotalForFuse = isTargeted ? fullBase.size : scan.files.size;
 			const deletions = [
-				{ destination: "local vault", triggered: plan.massDeleteTriggered, total: scan.files.size,
+				{
+					destination: "local vault",
+					triggered: plan.massDeleteTriggered,
+					total: localTotalForFuse,
 					actions: plan.actions.filter((a) => a.type === "delete_local" ||
-						(a.type === "conflict" && a.conflictKind === "edit_delete")) },
-				{ destination: "server vault", triggered: isMassDeleteTriggered(base.size, plan.summary.deleteRemote),
-					total: base.size, actions: plan.actions.filter((a) => a.type === "delete_remote") },
+						(a.type === "conflict" && a.conflictKind === "edit_delete")),
+				},
+				{
+					destination: "server vault",
+					triggered: isMassDeleteTriggered(fullBase.size, plan.summary.deleteRemote),
+					total: fullBase.size,
+					actions: plan.actions.filter((a) => a.type === "delete_remote"),
+				},
 			];
 			for (const { destination, triggered, total, actions } of deletions) {
 				if (!triggered) continue;
+				this.hideProgressNotice();
 				const allowed = await this.askMassDeleteConfirmation(
 					destination,
 					total,
@@ -602,7 +838,7 @@ export class SyncEngine {
 					this.updateStatus({
 						kind: "error",
 						summary: "Error",
-						detail: `Mass deletion paused (${actions.length} files). Run Sync now to review again.`,
+						detail: `Mass deletion paused (${actions.length} files). Run sync to review again.`,
 						activeUrl: this.client.getActiveUrl(),
 						vaultId: info.vault_id,
 						deviceName,
@@ -620,6 +856,7 @@ export class SyncEngine {
 
 			this.debug(
 				"Sync plan:",
+				`targeted=${String(isTargeted)}`,
 				`matched=${plan.summary.matched}`,
 				`pull=${plan.summary.pull}`,
 				`push=${plan.summary.push}`,
@@ -651,6 +888,11 @@ export class SyncEngine {
 
 			// Build live case-insensitive path set for runtime 409 conflict path generation.
 			const existingPathsLower = new Set<string>();
+			if (isTargeted) {
+				for (const p of fullBase.keys()) {
+					existingPathsLower.add(p.toLowerCase());
+				}
+			}
 			for (const p of scan.files.keys()) {
 				existingPathsLower.add(p.toLowerCase());
 			}
@@ -700,6 +942,7 @@ export class SyncEngine {
 				}
 				if (outcome.requestRerun) {
 					delete this.state.hashCache[action.path];
+					this.dirtyTracker.recordFilePath(action.path);
 					skippedErrors.push(`${action.path}: File changed or is busy. Sync will retry.`);
 					this.retryLater = true;
 				}
@@ -717,33 +960,58 @@ export class SyncEngine {
 			const deleteRemoteActions = plan.actions.filter((a) => a.type === "delete_remote");
 			const pushActions = plan.actions.filter((a) => a.type === "push");
 
-			try {
-				for (const action of deleteLocalAndEditDelete) {
+			const runSequentialPhase = async (items: SyncAction[], label: string): Promise<void> => {
+				if (items.length === 0) return;
+				let done = 0;
+				const total = items.length;
+				this.reportProgress(showProgress, `${label} (0/${total})...`, true);
+				for (const action of items) {
 					if (shouldStop()) return;
 					await runOneAction(action);
+					done++;
+					this.reportProgress(showProgress, `${label} (${done}/${total})...`, done === total);
 				}
-				for (const action of editEditConflicts) {
-					if (shouldStop()) return;
-					await runOneAction(action);
-				}
+			};
+
+			const runTransferPhase = async (
+				items: SyncAction[],
+				label: string,
+				getSize: (action: SyncAction) => number,
+			): Promise<void> => {
+				if (items.length === 0) return;
+				let done = 0;
+				const total = items.length;
+				this.reportProgress(showProgress, `${label} (0/${total})...`, true);
 				await runAdaptiveTransfers(
-					pullActions,
-					(action) => changes.entries.get(action.path)?.size ?? 0,
+					items,
+					getSize,
 					Platform.isMobile,
-					runOneAction,
+					async (action) => {
+						await runOneAction(action);
+						done++;
+						this.reportProgress(showProgress, `${label} (${done}/${total})...`, done === total);
+					},
 					shouldStop,
 				);
+			};
+
+			try {
+				await runSequentialPhase(deleteLocalAndEditDelete, "Moving local files to trash");
 				if (shouldStop()) return;
-				for (const action of deleteRemoteActions) {
-					if (shouldStop()) return;
-					await runOneAction(action);
-				}
-				await runAdaptiveTransfers(
+				await runSequentialPhase(editEditConflicts, "Saving conflict copies");
+				if (shouldStop()) return;
+				await runTransferPhase(
+					pullActions,
+					"Downloading files",
+					(action) => changes.entries.get(action.path)?.size ?? 0,
+				);
+				if (shouldStop()) return;
+				await runSequentialPhase(deleteRemoteActions, "Removing deleted files on server");
+				if (shouldStop()) return;
+				await runTransferPhase(
 					pushActions,
+					"Uploading files",
 					(action) => scan.files.get(action.path)?.size ?? 0,
-					Platform.isMobile,
-					runOneAction,
-					shouldStop,
 				);
 			} finally {
 				await this.flushPersistState();
@@ -751,6 +1019,9 @@ export class SyncEngine {
 			if (shouldStop()) return;
 
 			this.retryLater ||= !remoteDeltaComplete || skippedErrors.length > 0;
+			if (!remoteDeltaComplete || skippedErrors.length > 0) {
+				this.dirtyTracker.markFullScanNeeded();
+			}
 
 			if (remoteDeltaComplete && this.state.initialSyncPending) {
 				delete this.state.initialSyncPending;
@@ -783,56 +1054,46 @@ export class SyncEngine {
 				await this.persistState();
 			}
 
-			const nowMs = Date.now();
-			if (conflicts.length > 0) {
-				this.updateStatus({
-					kind: "conflicts",
-					summary: `Conflicts (${conflicts.length})`,
-					detail: `Created ${conflicts.length} conflict ${conflicts.length === 1 ? "copy" : "copies"}.`,
-					lastSyncAt: nowMs,
-					activeUrl: this.client.getActiveUrl(),
-					vaultId: info.vault_id,
-					deviceName,
-					lastSeq: this.state.lastSeq,
-					conflicts,
-					skippedErrors,
-				});
-			} else if (skippedErrors.length > 0) {
-				const onlyDirCollisions =
+			const extraHiddenConflictCandidates = new Set<string>([
+				...conflicts,
+				...this.status.conflicts,
+				...Object.keys(this.state.base),
+				...scan.files.keys(),
+			]);
+			const existingConflicts = await this.vaultFs.listConflictFiles(
+				this.ignoreMatcher,
+				this.settings.syncHiddenFiles,
+				extraHiddenConflictCandidates,
+			);
+			if (shouldStop()) return;
+
+			const outcome = resolveSyncOutcome({
+				existingConflicts,
+				newConflictCount: conflicts.length,
+				skippedErrors,
+				dirCaseCollisionCount: plan.dirCaseCollisions.length,
+				onlyDirCollisions:
 					plan.dirCaseCollisions.length > 0 &&
-					skippedErrors.length === collisionWarnings.length;
-				const detail = onlyDirCollisions
-					? `Skipped ${plan.dirCaseCollisions.length} ${plan.dirCaseCollisions.length === 1 ? "file" : "files"} due to folder case conflicts.`
-					: `Skipped ${skippedErrors.length} ${skippedErrors.length === 1 ? "file" : "files"} due to errors.`;
-				this.updateStatus({
-					kind: "error",
-					summary: `Error (${skippedErrors.length})`,
-					detail,
-					lastSyncAt: nowMs,
-					activeUrl: this.client.getActiveUrl(),
-					vaultId: info.vault_id,
-					deviceName,
-					lastSeq: this.state.lastSeq,
-					conflicts: [],
-					skippedErrors,
-				});
-			} else {
-				this.updateStatus({
-					kind: "idle",
-					summary: "Idle",
-					detail: `Synced cleanly (seq ${this.state.lastSeq}).`,
-					lastSyncAt: nowMs,
-					activeUrl: this.client.getActiveUrl(),
-					vaultId: info.vault_id,
-					deviceName,
-					lastSeq: this.state.lastSeq,
-					conflicts: [],
-					skippedErrors: [],
-				});
-				if (manual) {
-					new Notice("Sync complete.");
-				}
+					skippedErrors.length === collisionWarnings.length,
+				lastSeq: this.state.lastSeq,
+				nowMs: Date.now(),
+				activeUrl: this.client.getActiveUrl(),
+				vaultId: info.vault_id,
+				deviceName,
+			});
+
+			passCompleted = true;
+			this.hideProgressNotice();
+			this.updateStatus(outcome.status);
+			if (showProgress) {
+				new Notice(outcome.notice.message, outcome.notice.duration);
 			}
+		} finally {
+			this.hideProgressNotice();
+			if (!passCompleted && dirtySnapshot) {
+				this.dirtyTracker.restoreAfterAbort(dirtySnapshot, usedFullScan);
+			}
+		}
 	}
 
 	private async executeAction(
@@ -1047,7 +1308,7 @@ export class SyncEngine {
 		}
 	}
 
-	private handleSyncError(err: unknown, manual: boolean): void {
+	private handleSyncError(err: unknown, showNotice: boolean): void {
 		if (isTransientNetworkError(err)) {
 			const msg = this.client.redact(errorMessage(err));
 			this.debug("Server offline:", msg);
@@ -1057,6 +1318,9 @@ export class SyncEngine {
 				detail: msg,
 				activeUrl: this.client.getActiveUrl(),
 			});
+			if (showNotice) {
+				new Notice(`Sync failed: ${msg}`, 6000);
+			}
 			return;
 		}
 		if (err instanceof PlainSyncApiError) {
@@ -1079,8 +1343,8 @@ export class SyncEngine {
 				detail: err.message,
 				activeUrl: this.client.getActiveUrl(),
 			});
-			if (manual) {
-				new Notice(err.message, 6000);
+			if (showNotice) {
+				new Notice(`Sync failed: ${err.message}`, 6000);
 			}
 			return;
 		}
@@ -1093,7 +1357,7 @@ export class SyncEngine {
 			detail: msg,
 			activeUrl: this.client.getActiveUrl(),
 		});
-		if (manual) {
+		if (showNotice) {
 			new Notice(`Sync failed: ${msg}`, 6000);
 		}
 	}
@@ -1113,8 +1377,8 @@ export class SyncEngine {
 				vaultId,
 				deviceName,
 				recoveredFromCorruption: this.recoveredFromCorruption,
-				mergeSummary: mergePlan.summary,
-				matchServerSummary: matchPlan.summary,
+				mergePlan,
+				matchServerPlan: matchPlan,
 				dirCollisionWarnings: formatDirCaseCollisionWarnings(mergePlan.dirCaseCollisions),
 				onResolve: (mode) => {
 					if (this.activeModal === modal) {
@@ -1187,6 +1451,40 @@ export class SyncEngine {
 			this.persistFailed = true;
 			throw new Error("Could not write the sync state.");
 		}
+	}
+
+	private reportProgress(showNotice: boolean, detail: string, force = false): void {
+		const now = Date.now();
+		if (!force && detail === this.lastProgressMessage) {
+			return;
+		}
+		if (!force && now - this.lastProgressUpdateAt < 120) {
+			return;
+		}
+		this.lastProgressUpdateAt = now;
+		this.lastProgressMessage = detail;
+		this.updateStatus({
+			kind: "syncing",
+			summary: "Syncing",
+			detail,
+		});
+		if (showNotice) {
+			const message = `PlainSync: ${detail}`;
+			if (this.progressNotice) {
+				this.progressNotice.setMessage(message);
+			} else {
+				this.progressNotice = new Notice(message, 0);
+			}
+		}
+	}
+
+	private hideProgressNotice(): void {
+		if (this.progressNotice) {
+			this.progressNotice.hide();
+			this.progressNotice = null;
+		}
+		this.lastProgressMessage = "";
+		this.lastProgressUpdateAt = 0;
 	}
 
 	private updateStatus(patch: Partial<SyncStatusInfo>): void {

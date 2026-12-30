@@ -1,5 +1,6 @@
 import { ancestorDirs, buildConflictPath, normalizeRelPath } from "./paths.ts";
 import {
+	INITIAL_SYNC_PREVIEW_LIMIT,
 	MASS_DELETE_MIN_FILES,
 	MASS_DELETE_THRESHOLD_PERCENT,
 	type BaseEntry,
@@ -68,8 +69,162 @@ export interface PlanSyncOptions {
 	deviceName?: string;
 	now?: Date;
 	unreadablePaths?: ReadonlySet<string>;
+	existingPaths?: Iterable<string>;
+	massDeleteTotalCount?: number;
 	massDeleteMinFiles?: number;
 	massDeleteThresholdPercent?: number;
+}
+
+export interface InitialSyncPreviewGroup {
+	paths: string[];
+	total: number;
+	remaining: number;
+}
+
+export interface InitialSyncPreview {
+	pull: InitialSyncPreviewGroup;
+	push: InitialSyncPreviewGroup;
+	conflicts: InitialSyncPreviewGroup;
+	deleteLocal: InitialSyncPreviewGroup;
+}
+
+export function buildInitialSyncPreview(
+	plan: SyncPlan,
+	limit = INITIAL_SYNC_PREVIEW_LIMIT,
+): InitialSyncPreview {
+	const pull: string[] = [];
+	const push: string[] = [];
+	const conflicts: string[] = [];
+	const deleteLocal: string[] = [];
+
+	for (const action of plan.actions) {
+		switch (action.type) {
+			case "pull":
+				pull.push(action.path);
+				break;
+			case "push":
+				push.push(action.path);
+				break;
+			case "conflict":
+				conflicts.push(action.path);
+				break;
+			case "delete_local":
+				deleteLocal.push(action.path);
+				break;
+			default:
+				break;
+		}
+	}
+
+	const sliceGroup = (all: string[]): InitialSyncPreviewGroup => {
+		const paths = all.slice(0, limit);
+		return { paths, total: all.length, remaining: Math.max(0, all.length - paths.length) };
+	};
+
+	return {
+		pull: sliceGroup(pull),
+		push: sliceGroup(push),
+		conflicts: sliceGroup(conflicts),
+		deleteLocal: sliceGroup(deleteLocal),
+	};
+}
+
+/**
+ * Expands `dirtyPaths ∪ remoteChanges` with case-insensitive pairs and file/folder prefix
+ * conflicts from `fullBase` so targeted sync preserves rename ordering and prefix checks.
+ */
+export function expandTargetedPaths(
+	dirtyPaths: ReadonlySet<string>,
+	remoteChanges: ReadonlyMap<string, RemoteEntry>,
+	fullBase: ReadonlyMap<string, BaseEntry>,
+): Set<string> {
+	const targets = new Set<string>();
+	const seedLowers = new Set<string>();
+	const seedAncestorLowers = new Set<string>();
+	const seedPrefixesLower: string[] = [];
+
+	const addSeed = (raw: string): void => {
+		const norm = normalizeRelPath(raw);
+		if (!norm || targets.has(norm)) {
+			return;
+		}
+		targets.add(norm);
+		const lower = norm.toLowerCase();
+		seedLowers.add(lower);
+		seedPrefixesLower.push(`${lower}/`);
+		for (const dir of ancestorDirs(norm)) {
+			seedAncestorLowers.add(dir.toLowerCase());
+		}
+	};
+
+	for (const p of dirtyPaths) {
+		addSeed(p);
+	}
+	for (const p of remoteChanges.keys()) {
+		addSeed(p);
+	}
+
+	if (targets.size > 0) {
+		for (const basePath of fullBase.keys()) {
+			const norm = normalizeRelPath(basePath);
+			const lower = norm.toLowerCase();
+			if (
+				seedLowers.has(lower) ||
+				seedAncestorLowers.has(lower) ||
+				seedPrefixesLower.some((prefix) => lower.startsWith(prefix))
+			) {
+				targets.add(norm);
+			}
+		}
+	}
+
+	return targets;
+}
+
+/**
+ * Checks whether any ancestor directory across live `fullBase`, live `remoteChanges`, or
+ * `dirtyPaths` has two different casings. When true, caller must fall back to a full scan.
+ */
+export function hasDirCaseCollisionRisk(
+	fullBase: ReadonlyMap<string, BaseEntry>,
+	remoteChanges: ReadonlyMap<string, RemoteEntry>,
+	dirtyPaths: ReadonlySet<string>,
+): boolean {
+	const dirByLower = new Map<string, string>();
+	const registerAncestors = (rawPath: string): boolean => {
+		const norm = normalizeRelPath(rawPath);
+		for (const dir of ancestorDirs(norm)) {
+			const lower = dir.toLowerCase();
+			const existing = dirByLower.get(lower);
+			if (existing !== undefined && existing !== dir) {
+				return true;
+			}
+			dirByLower.set(lower, dir);
+		}
+		return false;
+	};
+
+	for (const basePath of fullBase.keys()) {
+		const norm = normalizeRelPath(basePath);
+		const remote = remoteChanges.get(norm);
+		if (remote?.deleted) {
+			continue;
+		}
+		if (registerAncestors(norm)) {
+			return true;
+		}
+	}
+	for (const [rawPath, entry] of remoteChanges.entries()) {
+		if (!entry.deleted && entry.hash !== null && registerAncestors(entry.path || rawPath)) {
+			return true;
+		}
+	}
+	for (const dirtyPath of dirtyPaths) {
+		if (registerAncestors(dirtyPath)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export function isMassDeleteTriggered(
@@ -255,6 +410,11 @@ export function planSync(
 	for (const p of remote.keys()) allPaths.add(p);
 
 	const existingPathsLower = new Set<string>();
+	if (options.existingPaths) {
+		for (const p of options.existingPaths) {
+			existingPathsLower.add(normalizeRelPath(p).toLowerCase());
+		}
+	}
 	for (const p of local.keys()) {
 		existingPathsLower.add(p.toLowerCase());
 	}
@@ -530,7 +690,7 @@ export function planSync(
 
 	const remoteDeleteLocalCount = deleteLocalActions.length + editDeleteConflictActions.length;
 	const massDeleteTriggered = !isInitialSync && isMassDeleteTriggered(
-		local.size,
+		options.massDeleteTotalCount ?? local.size,
 		remoteDeleteLocalCount,
 		options.massDeleteMinFiles,
 		options.massDeleteThresholdPercent,

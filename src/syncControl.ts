@@ -9,6 +9,8 @@ import {
 	SMALL_FILE_THRESHOLD_BYTES,
 	WAIT_ERROR_FALLBACK_MS,
 	WAIT_UNSUPPORTED_RETRY_MS,
+	type PrefetchedChanges,
+	type SyncStatusInfo,
 } from "./types.ts";
 
 export interface LifecycleTimers {
@@ -163,11 +165,17 @@ export async function runWithSilentRetry<T>(
 	}
 }
 
+export interface LifecycleTriggerOptions {
+	afterResume?: boolean;
+	resetActiveUrl?: boolean;
+	prefetchedChanges?: PrefetchedChanges;
+}
+
 export interface SyncLifecycleHooks {
 	canRun: () => boolean;
 	getLastSeq: () => number;
 	waitChanges: (since: number, timeoutSecs: number) => Promise<WaitChangesResult>;
-	triggerSync: (opts: { afterResume?: boolean }) => void;
+	triggerSync: (opts: LifecycleTriggerOptions) => void;
 	onOffline?: () => void;
 	onWaitFallback?: (reason: string, err?: unknown) => void;
 }
@@ -205,6 +213,8 @@ export class SyncLifecycleController {
 	private waitFallbackUntil = 0;
 
 	private resumeTimer: number | null = null;
+	private pendingResumeAfterResume = false;
+	private pendingResetActiveUrl = false;
 	private pollTimer: number | null = null;
 
 	constructor(hooks: SyncLifecycleHooks, opts: SyncLifecycleOptions) {
@@ -252,7 +262,7 @@ export class SyncLifecycleController {
 		const wasHidden = this.hidden;
 		this.hidden = false;
 		if (wasHidden && this.online) {
-			this.scheduleResumeSync();
+			this.scheduleResumeSync(true, false);
 		}
 	}
 
@@ -269,7 +279,7 @@ export class SyncLifecycleController {
 		const wasOffline = !this.online;
 		this.online = true;
 		if (wasOffline && !this.hidden) {
-			this.scheduleResumeSync();
+			this.scheduleResumeSync(true, true);
 		}
 	}
 
@@ -293,7 +303,7 @@ export class SyncLifecycleController {
 		this.waitFallbackUntil = 0;
 		this.pauseActivity();
 		if (!this.isPaused()) {
-			this.scheduleResumeSync(false);
+			this.scheduleResumeSync(false, false);
 		}
 	}
 
@@ -325,19 +335,30 @@ export class SyncLifecycleController {
 	private pauseActivity(): void {
 		this.waitGeneration++;
 		this.waitInFlight = false;
+		this.pendingResumeAfterResume = false;
+		this.pendingResetActiveUrl = false;
 		this.clearResumeTimer();
 		this.stopPolling();
 	}
 
-	private scheduleResumeSync(afterResume = true): void {
+	private scheduleResumeSync(afterResume = true, resetActiveUrl = false): void {
+		this.pendingResumeAfterResume ||= afterResume;
+		this.pendingResetActiveUrl ||= resetActiveUrl;
 		this.clearResumeTimer();
 		this.resumeTimer = this.timers.setTimeout(() => {
 			this.resumeTimer = null;
+			const nextAfterResume = this.pendingResumeAfterResume;
+			const nextResetActiveUrl = this.pendingResetActiveUrl;
+			this.pendingResumeAfterResume = false;
+			this.pendingResetActiveUrl = false;
 			if (this.isPaused()) {
 				return;
 			}
 			if (this.hooks.canRun()) {
-				this.hooks.triggerSync({ afterResume });
+				this.hooks.triggerSync({
+					afterResume: nextAfterResume,
+					resetActiveUrl: nextResetActiveUrl,
+				});
 			} else {
 				this.ensureActivity();
 			}
@@ -374,8 +395,9 @@ export class SyncLifecycleController {
 
 	private async executeWaitRound(gen: number): Promise<void> {
 		try {
+			const since = this.hooks.getLastSeq();
 			const result = await this.hooks.waitChanges(
-				this.hooks.getLastSeq(),
+				since,
 				this.waitTimeoutSecs,
 			);
 			if (gen !== this.waitGeneration || this.isPaused()) {
@@ -384,7 +406,10 @@ export class SyncLifecycleController {
 			this.waitInFlight = false;
 
 			if (result.kind === "changes") {
-				this.hooks.triggerSync({ afterResume: false });
+				this.hooks.triggerSync({
+					afterResume: false,
+					prefetchedChanges: { since, response: result.response },
+				});
 				return;
 			}
 			if (result.kind === "timeout") {
@@ -432,4 +457,154 @@ export class SyncLifecycleController {
 			this.pollTimer = null;
 		}
 	}
+}
+
+export interface DirtyScanSnapshot {
+	fullScan: boolean;
+	dirtyPaths: Set<string>;
+}
+
+/**
+ * Tracks locally modified file paths between sync runs and falls back to full scan
+ * on startup, folder events, settings changes, or after errors/aborts.
+ */
+export class DirtyPathTracker {
+	private dirtyPaths = new Set<string>();
+	private needsFullScan = true;
+
+	recordFilePath(nfcPath: string): void {
+		if (nfcPath) {
+			this.dirtyPaths.add(nfcPath);
+		}
+	}
+
+	recordFolderEvent(): void {
+		this.needsFullScan = true;
+	}
+
+	markFullScanNeeded(): void {
+		this.needsFullScan = true;
+	}
+
+	needsFullScanNext(): boolean {
+		return this.needsFullScan;
+	}
+
+	getDirtyPaths(): ReadonlySet<string> {
+		return this.dirtyPaths;
+	}
+
+	consumeForPass(forceFullScan: boolean): DirtyScanSnapshot {
+		const fullScan = forceFullScan || this.needsFullScan;
+		const dirtyPaths = new Set(this.dirtyPaths);
+		this.dirtyPaths.clear();
+		if (fullScan) {
+			this.needsFullScan = false;
+		}
+		return { fullScan, dirtyPaths };
+	}
+
+	restoreAfterAbort(snapshot: DirtyScanSnapshot, forceFullScan = false): void {
+		for (const p of snapshot.dirtyPaths) {
+			this.dirtyPaths.add(p);
+		}
+		if (forceFullScan || snapshot.fullScan) {
+			this.needsFullScan = true;
+		}
+	}
+}
+
+export interface SyncOutcomeInput {
+	existingConflicts: string[];
+	newConflictCount: number;
+	skippedErrors: string[];
+	dirCaseCollisionCount: number;
+	onlyDirCollisions: boolean;
+	lastSeq: number;
+	nowMs: number;
+	activeUrl: string | null;
+	vaultId: string;
+	deviceName: string;
+}
+
+export interface ResolvedSyncOutcome {
+	status: SyncStatusInfo;
+	notice: { message: string; duration?: number };
+}
+
+export function resolveSyncOutcome(input: SyncOutcomeInput): ResolvedSyncOutcome {
+	const {
+		existingConflicts,
+		newConflictCount,
+		skippedErrors,
+		dirCaseCollisionCount,
+		onlyDirCollisions,
+		lastSeq,
+		nowMs,
+		activeUrl,
+		vaultId,
+		deviceName,
+	} = input;
+
+	if (skippedErrors.length > 0) {
+		const detail = onlyDirCollisions
+			? `Skipped ${dirCaseCollisionCount} ${dirCaseCollisionCount === 1 ? "file" : "files"} due to folder case conflicts.`
+			: `Skipped ${skippedErrors.length} ${skippedErrors.length === 1 ? "file" : "files"} due to errors.`;
+		return {
+			status: {
+				kind: "error",
+				summary: `Error (${skippedErrors.length})`,
+				detail,
+				lastSyncAt: nowMs,
+				activeUrl,
+				vaultId,
+				deviceName,
+				lastSeq,
+				conflicts: existingConflicts,
+				skippedErrors,
+			},
+			notice: { message: detail, duration: 8000 },
+		};
+	}
+
+	if (existingConflicts.length > 0) {
+		const copyWord = (n: number) => (n === 1 ? "copy" : "copies");
+		const detail = newConflictCount > 0
+			? `Created ${newConflictCount} conflict ${copyWord(newConflictCount)}.`
+			: `Synced cleanly (seq ${lastSeq}); ${existingConflicts.length} conflict ${copyWord(existingConflicts.length)} in vault.`;
+		const noticeMessage = newConflictCount > 0
+			? `Sync completed with ${newConflictCount} conflict ${copyWord(newConflictCount)}.`
+			: "Synced cleanly.";
+		return {
+			status: {
+				kind: "conflicts",
+				summary: `Conflicts (${existingConflicts.length})`,
+				detail,
+				lastSyncAt: nowMs,
+				activeUrl,
+				vaultId,
+				deviceName,
+				lastSeq,
+				conflicts: existingConflicts,
+				skippedErrors: [],
+			},
+			notice: newConflictCount > 0 ? { message: noticeMessage, duration: 8000 } : { message: noticeMessage },
+		};
+	}
+
+	return {
+		status: {
+			kind: "idle",
+			summary: "Idle",
+			detail: `Synced cleanly (seq ${lastSeq}).`,
+			lastSyncAt: nowMs,
+			activeUrl,
+			vaultId,
+			deviceName,
+			lastSeq,
+			conflicts: [],
+			skippedErrors: [],
+		},
+		notice: { message: "Synced cleanly." },
+	};
 }
