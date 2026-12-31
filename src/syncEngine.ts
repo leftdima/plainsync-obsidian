@@ -88,6 +88,8 @@ export class SyncEngine {
 	private debounceTimer: number | null = null;
 	private activeModal: Modal | null = null;
 	private progressNotice: Notice | null = null;
+	private activityToastEl: HTMLDivElement | null = null;
+	private activityToastTimer: number | null = null;
 	private lastProgressUpdateAt = 0;
 	private lastProgressMessage = "";
 	private readonly dirtyTracker = new DirtyPathTracker();
@@ -332,6 +334,7 @@ export class SyncEngine {
 			}
 			this.activeModal?.close();
 			this.hideProgressNotice();
+			this.hideActivityToast();
 			this.cancelPendingRetryTimers();
 			this.lifecycle.setHidden(true);
 
@@ -369,6 +372,7 @@ export class SyncEngine {
 		if (!online) {
 			this.activeModal?.close();
 			this.hideProgressNotice();
+			this.hideActivityToast();
 			this.cancelPendingRetryTimers();
 			if (!this.syncing) this.client.cancelPending();
 		}
@@ -563,6 +567,7 @@ export class SyncEngine {
 		this.lifecycle.dispose();
 		this.cancelPendingRetryTimers();
 		this.hideProgressNotice();
+		this.hideActivityToast();
 		if (this.debounceTimer !== null) {
 			window.clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
@@ -1206,12 +1211,12 @@ export class SyncEngine {
 			this.updateStatus(outcome.status);
 			if (showProgress) {
 				if (skippedErrors.length === 0 && conflicts.length === 0 && activityNotice) {
-					new Notice(activityNotice, 2500);
+					this.showActivityToast(activityNotice);
 				} else {
 					new Notice(outcome.notice.message, outcome.notice.duration);
 				}
 			} else if (!flushOnHide && this.settings.notifyOnSync && activityNotice) {
-				new Notice(activityNotice, 2500);
+				this.showActivityToast(activityNotice);
 			}
 		} finally {
 			this.hideProgressNotice();
@@ -1600,6 +1605,42 @@ export class SyncEngine {
 			} else {
 				this.progressNotice = new Notice(message, 0);
 			}
+		}
+	}
+
+	private showActivityToast(message: string, durationMs = 2200): void {
+		if (this.unloaded || typeof window === "undefined" || !window.document.body) {
+			return;
+		}
+		if (this.activityToastTimer !== null) {
+			window.clearTimeout(this.activityToastTimer);
+			this.activityToastTimer = null;
+		}
+		if (!this.activityToastEl || !this.activityToastEl.isConnected) {
+			this.activityToastEl = window.document.body.createDiv({
+				cls: "plainsync-toast",
+				attr: {
+					role: "status",
+					"aria-live": "polite",
+				},
+			});
+		}
+		this.activityToastEl.setText(message);
+		this.activityToastEl.addClass("plainsync-toast-visible");
+		this.activityToastTimer = window.setTimeout(() => {
+			this.activityToastTimer = null;
+			this.hideActivityToast();
+		}, durationMs);
+	}
+
+	private hideActivityToast(): void {
+		if (this.activityToastTimer !== null) {
+			window.clearTimeout(this.activityToastTimer);
+			this.activityToastTimer = null;
+		}
+		if (this.activityToastEl) {
+			this.activityToastEl.remove();
+			this.activityToastEl = null;
 		}
 	}
 

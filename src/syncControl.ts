@@ -569,7 +569,7 @@ export function formatSyncActivityNotice(counts: SyncActivityCounts): string | n
 	if (parts.length === 0) {
 		return null;
 	}
-	return `PlainSync: synced (${parts.join(", ")})`;
+	return `PlainSync ${parts.join(" ")}`;
 }
 
 export interface SyncOutcomeInput {

@@ -907,7 +907,7 @@ void describe("formatSyncActivityNotice", () => {
 				deletedRemote: 0,
 				conflicts: 0,
 			}),
-			"PlainSync: synced (↑1)",
+			"PlainSync ↑1",
 		);
 		assert.equal(
 			formatSyncActivityNotice({
@@ -917,7 +917,7 @@ void describe("formatSyncActivityNotice", () => {
 				deletedRemote: 1,
 				conflicts: 1,
 			}),
-			"PlainSync: synced (↑2, ↓3, −2, !1)",
+			"PlainSync ↑2 ↓3 −2 !1",
 		);
 	});
 });
