@@ -15,7 +15,13 @@ const BUILTIN_IGNORED_SEGMENTS_CI = new Set([
 	".sync-trash",
 	".ds_store",
 	"thumbs.db",
+	"desktop.ini",
 	".nomedia",
+	".spotlight-v100",
+	".trashes",
+	".fseventsd",
+	".stfolder",
+	".stversions",
 ]);
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -170,8 +176,12 @@ export class IgnoreMatcher {
 				seg.endsWith(".icloud") ||
 				seg.endsWith(".swp") ||
 				seg.endsWith(".tmp") ||
+				seg.endsWith(".crdownload") ||
+				seg.endsWith(".part") ||
 				seg.endsWith("~") ||
-				seg.startsWith(".#")
+				seg.startsWith(".#") ||
+				seg.startsWith("._") ||
+				seg.startsWith("~$")
 			) {
 				return true;
 			}

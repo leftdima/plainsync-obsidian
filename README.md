@@ -43,8 +43,8 @@ If both **Local URL** (e.g. `http://192.168.1.10:8787`) and **Server URL** (e.g.
 
 ## What is synced
 
-- **Synced:** Markdown notes, attachments/binary files, and optionally hidden dotfiles outside Obsidian's configuration folder (toggle **Sync hidden files** in settings).
-- **Not synced:** Obsidian's configuration directory (`.obsidian/`), `.git/`, `.trash/`, `.sync-trash/`, OS/editor temporary files, and any custom **Ignore patterns** you configure.
+- **Synced:** Markdown notes, attachments/binary files, Canvas/Bases, and optionally hidden dotfiles outside Obsidian's configuration folder (toggle **Sync hidden files** in settings).
+- **Not synced (built-in ignore):** Obsidian's configuration directory (`.obsidian/`), `.git/`, `.trash/`, `.sync-trash/`, OS and sync-tool junk (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `.nomedia`, `.Spotlight-V100/`, `.Trashes/`, `.fseventsd/`, `.stfolder`, `.stversions/`, `._*`), Office/editor/download temp files (`~$*`, `*.icloud`, `*.swp`, `*.tmp`, `*.crdownload`, `*.part`, `*~`, `.#*`), and any custom **Ignore patterns** you configure.
 
 ## Network usage & security model
 
@@ -56,8 +56,15 @@ If both **Local URL** (e.g. `http://192.168.1.10:8787`) and **Server URL** (e.g.
 
 Bulk deletions require confirmation before PlainSync applies them to your local vault or server vault.
 
-### Do not mix with iCloud, OneDrive, Dropbox, or other sync tools
-Do **not** place a PlainSync-managed vault inside a folder simultaneously synced by iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing, or Obsidian Sync. Running two sync engines against the same folder can cause duplicate conflict copies or unintended file deletions.
+### Disable other sync plugins and cloud sync
+Do **not** run another sync tool against the same vault folder while PlainSync is enabled. Disable **Self-hosted LiveSync**, **Remotely Save**, **Obsidian Sync**, **Syncthing**, **iCloud Drive**, **OneDrive**, **Dropbox**, **Google Drive**, and automatic `git pull` in **Obsidian Git** before enabling PlainSync. Running two sync engines against the same folder causes duplicate conflict copies, sync loops, or unintended deletions.
+
+*(Because `.git/` is ignored by PlainSync, using Git on the server side for manual/scheduled backups is safe—just do not run automatic client-side `Obsidian Git` sync alongside PlainSync.)*
+
+### Compatibility with other Obsidian plugins
+- **Works out of the box:** **Excalidraw** (`*.excalidraw.md`), **Canvas** (`*.canvas`), **Bases** (`*.base`), **Dataview**, **Templater**, **Kanban**, **Tasks**, **Calendar**, **QuickAdd**, **Omnisearch**, **Make.md** (`.space/`), and **Copilot**.
+- **Add to Ignore patterns (local caches stored in vault root):** plugins that keep large, frequently rewritten local caches/embeddings outside `.obsidian/` should be excluded in **Settings → PlainSync → Ignore patterns**—for example, add `.smart-env/` if you use **Smart Connections**.
+- **Auto-edit plugins (Linter, Update time on edit):** compatible, but if a plugin automatically modifies frontmatter (such as an `updated` timestamp) merely on opening a note on two devices at once, it can trigger extra conflict copies.
 
 ### Cloudflare Tunnel / Proxy (WAF Skip rule)
 If your server is fronted by Cloudflare, Managed WAF / OWASP rules can falsely block Markdown notes containing code snippets, SQL, HTML, or special characters in `?path=` with `403 Forbidden`.
@@ -68,8 +75,17 @@ Create a Cloudflare **WAF Custom Rule** for your sync hostname:
 
 ## Commands
 
+- **PlainSync: Show sync status** — open the sync status, conflicts, and active URL modal (also available via the ribbon icon and settings header on mobile).
 - **PlainSync: Sync now** — run an incremental sync immediately.
 - **PlainSync: Full rescan** — re-hash all local files and reconcile against the full server index.
+
+## Version compatibility
+
+PlainSync checks `protocol_version` on `/api/v1/info`. Releases sharing the same protocol version are backwards-compatible—you do **not** need to update the plugin and server at the same time unless noted below.
+
+| Plugin (`plainsync-obsidian`) | Server (`plainsync`) | Protocol | Notes |
+| --- | --- | --- | --- |
+| `0.1.x` – `0.2.x` | `0.1.x` | `v1` (`/api/v1/`) | Compatible in both directions. `0.2.1+` recommended for built-in Android `.nomedia` ignore, mobile status/progress UI, and faster incremental sync. |
 
 ## License
 
