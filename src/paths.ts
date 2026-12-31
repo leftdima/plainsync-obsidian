@@ -15,6 +15,7 @@ const BUILTIN_IGNORED_SEGMENTS_CI = new Set([
 	".sync-trash",
 	".ds_store",
 	"thumbs.db",
+	".nomedia",
 ]);
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;

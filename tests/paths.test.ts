@@ -72,6 +72,8 @@ void describe("paths and NFC normalization", () => {
 			".sync-trash/123/a.md",
 			".DS_Store",
 			"dir/Thumbs.db",
+			"dir/.nomedia",
+			".NOMEDIA",
 			"photo.icloud",
 			".note.md.swp",
 			"file.tmp",
