@@ -99,6 +99,10 @@ export class InitialSyncModal extends Modal {
 			? "Local sync state was missing or damaged. Choose how to reconcile this vault with the server."
 			: `Ready to sync vault "${this.opts.vaultId}" as "${this.opts.deviceName}". Choose how to reconcile existing local files.`;
 		contentEl.createEl("p", { text: intro });
+		contentEl.createDiv({
+			cls: "plainsync-modal-warning",
+			text: "Back up your vault before your first sync, especially before using match server.",
+		});
 
 		const modeGroup = contentEl.createDiv({ cls: "plainsync-mode-group" });
 		const summaryEl = contentEl.createDiv({ cls: "plainsync-modal-summary" });
@@ -338,11 +342,21 @@ export class MassDeleteModal extends Modal {
 
 export class StatusDetailModal extends Modal {
 	private readonly status: SyncStatusInfo;
+	private readonly paused: boolean;
+	private readonly onTogglePause: () => void;
 	private readonly onSyncNow: () => void;
 
-	constructor(app: App, status: SyncStatusInfo, onSyncNow: () => void) {
+	constructor(
+		app: App,
+		status: SyncStatusInfo,
+		paused: boolean,
+		onTogglePause: () => void,
+		onSyncNow: () => void,
+	) {
 		super(app);
 		this.status = status;
+		this.paused = paused;
+		this.onTogglePause = onTogglePause;
 		this.onSyncNow = onSyncNow;
 	}
 
@@ -406,6 +420,13 @@ export class StatusDetailModal extends Modal {
 		const closeBtn = actions.createEl("button", { text: "Close" });
 		closeBtn.addEventListener("click", () => {
 			this.close();
+		});
+		const pauseBtn = actions.createEl("button", {
+			text: this.paused ? "Resume sync" : "Pause sync",
+		});
+		pauseBtn.addEventListener("click", () => {
+			this.close();
+			this.onTogglePause();
 		});
 		const syncBtn = actions.createEl("button", {
 			text: "Sync now",

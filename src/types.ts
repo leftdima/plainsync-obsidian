@@ -66,9 +66,12 @@ export interface PlainSyncSettings {
 	serverUrl: string;
 	localUrl: string;
 	token: string;
+	tokenSecretId: string;
 	syncHiddenFiles: boolean;
 	ignorePatterns: string[];
 	pollIntervalSeconds: number;
+	paused: boolean;
+	notifyOnSync: boolean;
 	debugLogging: boolean;
 }
 
@@ -76,9 +79,12 @@ export const DEFAULT_SETTINGS: PlainSyncSettings = {
 	serverUrl: "",
 	localUrl: "",
 	token: "",
+	tokenSecretId: "",
 	syncHiddenFiles: true,
 	ignorePatterns: [],
 	pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
+	paused: false,
+	notifyOnSync: false,
 	debugLogging: false,
 };
 
@@ -115,7 +121,13 @@ export interface LocalFileEntry {
 
 export type InitialSyncMode = "merge" | "match_server";
 
-export type SyncStatusKind = "idle" | "syncing" | "offline" | "conflicts" | "error";
+export type SyncStatusKind =
+	| "idle"
+	| "syncing"
+	| "paused"
+	| "offline"
+	| "conflicts"
+	| "error";
 
 export interface SyncStatusInfo {
 	kind: SyncStatusKind;

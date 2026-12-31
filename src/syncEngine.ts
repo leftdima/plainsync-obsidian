@@ -25,6 +25,7 @@ import {
 	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	formatSyncActivityNotice,
 	resolveSyncOutcome,
 	runAdaptiveTransfers,
 	runWithSilentRetry,
@@ -48,11 +49,13 @@ export interface TriggerSyncOptions {
 	fullRescan?: boolean;
 	afterResume?: boolean;
 	resetActiveUrl?: boolean;
+	flushOnHide?: boolean;
 	prefetchedChanges?: PrefetchedChanges;
 }
 
 export interface UpdateSettingsOptions {
 	deferInitialSync?: boolean;
+	effectiveToken?: string;
 }
 
 function errorMessage(err: unknown): string {
@@ -162,6 +165,7 @@ export class SyncEngine {
 				pollIntervalSeconds: settings.pollIntervalSeconds,
 				initialHidden: typeof window !== "undefined" ? window.document.hidden : false,
 				initialOnline: typeof navigator !== "undefined" ? navigator.onLine !== false : true,
+				initialManualPaused: settings.paused,
 			},
 		);
 	}
@@ -181,6 +185,18 @@ export class SyncEngine {
 			Object.keys(this.state.base),
 		);
 		if (this.unloaded) return;
+		if (this.settings.paused) {
+			this.updateStatus({
+				kind: "paused",
+				summary: "Paused",
+				vaultId: this.state.vaultId,
+				deviceName: this.state.deviceName,
+				lastSeq: this.state.lastSeq,
+				conflicts: existingConflicts,
+				detail: "Sync paused. Resume when ready.",
+			});
+			return;
+		}
 		this.updateStatus({
 			kind: existingConflicts.length > 0 ? "conflicts" : "idle",
 			summary: existingConflicts.length > 0 ? `Conflicts (${existingConflicts.length})` : "Idle",
@@ -216,6 +232,10 @@ export class SyncEngine {
 		return this.state.vaultUuid;
 	}
 
+	isPaused(): boolean {
+		return this.lifecycle.isManualPaused();
+	}
+
 	isInitialSyncNeeded(): boolean {
 		return (
 			this.state.initialSyncPending === true ||
@@ -224,13 +244,16 @@ export class SyncEngine {
 	}
 
 	updateSettings(settings: PlainSyncSettings, opts: UpdateSettingsOptions = {}): void {
+		const effectiveToken = opts.effectiveToken ?? settings.token;
 		const rescan =
 			settings.syncHiddenFiles !== this.settings.syncHiddenFiles ||
 			JSON.stringify(settings.ignorePatterns) !== JSON.stringify(this.settings.ignorePatterns);
 		const connectionChanged =
 			settings.serverUrl !== this.settings.serverUrl ||
 			settings.localUrl !== this.settings.localUrl ||
-			settings.token !== this.settings.token;
+			settings.token !== this.settings.token ||
+			settings.tokenSecretId !== this.settings.tokenSecretId;
+		const pauseChanged = settings.paused !== this.settings.paused;
 		this.configRevision++;
 		this.cancelPendingRetryTimers();
 		this.activeModal?.close();
@@ -244,11 +267,29 @@ export class SyncEngine {
 		this.client.updateConfig({
 			serverUrl: settings.serverUrl,
 			localUrl: settings.localUrl,
-			token: settings.token,
+			token: effectiveToken,
 		});
 		this.client.invalidateInfoCache();
 		this.hardBlockedReason = null;
 		this.lifecycle.updatePollInterval(settings.pollIntervalSeconds);
+		this.lifecycle.setManualPaused(settings.paused);
+
+		if (settings.paused) {
+			if (this.debounceTimer !== null) {
+				window.clearTimeout(this.debounceTimer);
+				this.debounceTimer = null;
+			}
+			if (!this.syncing) {
+				this.client.cancelPending();
+			}
+			this.updateStatus({
+				kind: "paused",
+				summary: "Paused",
+				detail: "Sync paused. Resume when ready.",
+				activeUrl: this.client.getActiveUrl(),
+			});
+			return;
+		}
 
 		const deferInitial =
 			this.client.hasCredentials() &&
@@ -270,6 +311,10 @@ export class SyncEngine {
 			if (this.syncing && this.client.hasCredentials()) {
 				this.rerunRequested = true;
 			}
+			if (pauseChanged && this.client.hasCredentials()) {
+				void this.triggerSync({ manual: false });
+				return;
+			}
 			this.lifecycle.onSettingsUpdated();
 		}
 	}
@@ -278,17 +323,36 @@ export class SyncEngine {
 		if (this.unloaded) {
 			return;
 		}
-		if (hidden && this.debounceTimer !== null) {
-			window.clearTimeout(this.debounceTimer);
-			this.debounceTimer = null;
-		}
 		if (hidden) {
+			const hasPendingLocalChanges =
+				this.debounceTimer !== null || this.dirtyTracker.getDirtyPaths().size > 0;
+			if (this.debounceTimer !== null) {
+				window.clearTimeout(this.debounceTimer);
+				this.debounceTimer = null;
+			}
 			this.activeModal?.close();
 			this.hideProgressNotice();
 			this.cancelPendingRetryTimers();
-			if (!this.syncing) this.client.cancelPending();
+			this.lifecycle.setHidden(true);
+
+			const shouldFlush =
+				hasPendingLocalChanges &&
+				!this.syncing &&
+				this.stateLoaded &&
+				this.client.hasCredentials() &&
+				!this.lifecycle.isManualPaused() &&
+				!this.lifecycle.isOffline() &&
+				!this.awaitingUserAction &&
+				!this.hardBlockedReason &&
+				!this.isInitialSyncNeeded();
+			if (shouldFlush) {
+				void this.triggerSync({ flushOnHide: true });
+			} else if (!this.syncing) {
+				this.client.cancelPending();
+			}
+			return;
 		}
-		this.lifecycle.setHidden(hidden);
+		this.lifecycle.setHidden(false);
 	}
 
 	handleOnlineChange(online: boolean): void {
@@ -384,7 +448,17 @@ export class SyncEngine {
 		if (this.unloaded) {
 			return;
 		}
-		if (!opts.manual && (this.lifecycle.isPaused() || this.awaitingUserAction || this.hardBlockedReason)) {
+		if (this.lifecycle.isManualPaused()) {
+			if (opts.manual) {
+				new Notice("PlainSync is paused. Resume sync first.");
+			}
+			return;
+		}
+		if (opts.flushOnHide) {
+			if (this.lifecycle.isOffline() || this.awaitingUserAction || this.hardBlockedReason) {
+				return;
+			}
+		} else if (!opts.manual && (this.lifecycle.isPaused() || this.awaitingUserAction || this.hardBlockedReason)) {
 			return;
 		}
 		if (!this.stateLoaded) {
@@ -394,7 +468,7 @@ export class SyncEngine {
 				this.handleSyncError(new Error("Could not read the sync state."), Boolean(opts.manual));
 				return;
 			}
-			if (this.unloaded) return;
+			if (this.unloaded || this.lifecycle.isManualPaused()) return;
 		}
 
 		if (opts.manual) {
@@ -418,15 +492,17 @@ export class SyncEngine {
 		}
 
 		if (this.syncing) {
-			this.rerunRequested = true;
-			if (opts.manual) {
-				this.rerunManual = true;
-			}
-			if (opts.fullRescan) {
-				this.rerunFullRescan = true;
-			}
-			if (opts.resetActiveUrl) {
-				this.rerunResetActiveUrl = true;
+			if (!opts.flushOnHide) {
+				this.rerunRequested = true;
+				if (opts.manual) {
+					this.rerunManual = true;
+				}
+				if (opts.fullRescan) {
+					this.rerunFullRescan = true;
+				}
+				if (opts.resetActiveUrl) {
+					this.rerunResetActiveUrl = true;
+				}
 			}
 			return;
 		}
@@ -437,6 +513,7 @@ export class SyncEngine {
 		let nextFullRescan = Boolean(opts.fullRescan) || this.rerunFullRescan;
 		let nextAfterResume = Boolean(opts.afterResume);
 		let nextResetActiveUrl = Boolean(opts.resetActiveUrl) || this.rerunResetActiveUrl;
+		let nextFlushOnHide = Boolean(opts.flushOnHide);
 		let nextPrefetched = opts.prefetchedChanges;
 
 		try {
@@ -452,6 +529,7 @@ export class SyncEngine {
 					nextFullRescan,
 					nextAfterResume,
 					nextResetActiveUrl,
+					nextFlushOnHide,
 					nextPrefetched,
 				);
 
@@ -460,6 +538,7 @@ export class SyncEngine {
 					!this.rerunRequested ||
 					this.awaitingUserAction ||
 					this.hardBlockedReason ||
+					this.lifecycle.isManualPaused() ||
 					(!this.rerunManual && this.lifecycle.isPaused())
 				) {
 					break;
@@ -468,6 +547,7 @@ export class SyncEngine {
 				nextFullRescan = this.rerunFullRescan;
 				nextAfterResume = false;
 				nextResetActiveUrl = this.rerunResetActiveUrl;
+				nextFlushOnHide = false;
 				nextPrefetched = undefined;
 			}
 		} finally {
@@ -507,11 +587,17 @@ export class SyncEngine {
 		fullRescan: boolean,
 		afterResume: boolean,
 		resetActiveUrl: boolean,
+		flushOnHide: boolean,
 		prefetchedChanges?: PrefetchedChanges,
 	): Promise<void> {
-		const allowSilentRetry = !manual || afterResume;
+		const allowSilentRetry = !flushOnHide && (!manual || afterResume);
 		const revision = this.configRevision;
-		const showErrorNotice = manual || this.isInitialSyncNeeded();
+		const showErrorNotice = manual || (!flushOnHide && this.isInitialSyncNeeded());
+		const isStopped = () =>
+			this.unloaded ||
+			revision !== this.configRevision ||
+			this.lifecycle.isManualPaused() ||
+			(flushOnHide ? this.lifecycle.isOffline() : (!manual && this.lifecycle.isPaused()));
 		let firstAttempt = true;
 
 		try {
@@ -524,11 +610,11 @@ export class SyncEngine {
 							this.client.invalidateInfoCache();
 						}
 						firstAttempt = false;
-						await this.runSinglePass(manual, fullRescan, afterResume, resetUrl, prefetched);
+						await this.runSinglePass(manual, fullRescan, afterResume, resetUrl, flushOnHide, prefetched);
 					},
 					{
 						shouldRetry: isTransientNetworkError,
-						shouldCancel: () => this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused()),
+						shouldCancel: isStopped,
 						timers: {
 							setTimeout: (fn, ms) => {
 								const id = window.setTimeout(() => {
@@ -546,10 +632,10 @@ export class SyncEngine {
 					},
 				);
 			} else {
-				await this.runSinglePass(manual, fullRescan, afterResume, resetActiveUrl, prefetchedChanges);
+				await this.runSinglePass(manual, fullRescan, afterResume, resetActiveUrl, flushOnHide, prefetchedChanges);
 			}
 		} catch (err) {
-			if (this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused())) {
+			if (isStopped()) {
 				return;
 			}
 			this.client.invalidateInfoCache();
@@ -558,7 +644,9 @@ export class SyncEngine {
 			}
 			this.dirtyTracker.markFullScanNeeded();
 			this.retryLater = true;
-			this.handleSyncError(err, showErrorNotice);
+			if (!flushOnHide) {
+				this.handleSyncError(err, showErrorNotice);
+			}
 		}
 	}
 
@@ -567,12 +655,20 @@ export class SyncEngine {
 		fullRescan: boolean,
 		afterResume: boolean,
 		resetUrlBeforeProbe: boolean,
+		flushOnHide: boolean,
 		prefetchedChanges?: PrefetchedChanges,
 	): Promise<void> {
 		const isInitialSync = this.isInitialSyncNeeded();
-		const showProgress = manual || isInitialSync;
+		if (flushOnHide && isInitialSync) {
+			return;
+		}
+		const showProgress = !flushOnHide && (manual || isInitialSync);
 		const revision = this.configRevision;
-		const shouldStop = () => this.unloaded || revision !== this.configRevision || (!manual && this.lifecycle.isPaused());
+		const shouldStop = () =>
+			this.unloaded ||
+			revision !== this.configRevision ||
+			this.lifecycle.isManualPaused() ||
+			(flushOnHide ? this.lifecycle.isOffline() : (!manual && this.lifecycle.isPaused()));
 		const skippedErrors: string[] = [];
 		const conflicts: string[] = [];
 		let stateDirty = this.persistFailed;
@@ -705,6 +801,9 @@ export class SyncEngine {
 			}
 
 			if (usedFullScan) {
+				if (flushOnHide) {
+					return;
+				}
 				this.reportProgress(showProgress, "Scanning local files...", true);
 				scan = await this.vaultFs.scanLocalFiles(
 					this.ignoreMatcher,
@@ -823,6 +922,9 @@ export class SyncEngine {
 			];
 			for (const { destination, triggered, total, actions } of deletions) {
 				if (!triggered) continue;
+				if (flushOnHide) {
+					return;
+				}
 				this.hideProgressNotice();
 				const allowed = await this.askMassDeleteConfirmation(
 					destination,
@@ -921,8 +1023,16 @@ export class SyncEngine {
 				}
 			}
 
+			const activity = {
+				pushed: 0,
+				pulled: 0,
+				deletedLocal: 0,
+				deletedRemote: 0,
+			};
+
 			const runOneAction = async (action: SyncAction): Promise<void> => {
 				if (shouldStop()) return;
+				const errorsBefore = skippedErrors.length;
 				const outcome = await this.executeAction(
 					action,
 					scan.files.get(action.path),
@@ -945,6 +1055,11 @@ export class SyncEngine {
 					this.dirtyTracker.recordFilePath(action.path);
 					skippedErrors.push(`${action.path}: File changed or is busy. Sync will retry.`);
 					this.retryLater = true;
+				} else if (!outcome.remoteIncomplete && skippedErrors.length === errorsBefore) {
+					if (action.type === "push") activity.pushed++;
+					else if (action.type === "pull") activity.pulled++;
+					else if (action.type === "delete_local") activity.deletedLocal++;
+					else if (action.type === "delete_remote") activity.deletedRemote++;
 				}
 			};
 
@@ -1082,11 +1197,21 @@ export class SyncEngine {
 				deviceName,
 			});
 
+			const activityNotice = formatSyncActivityNotice({
+				...activity,
+				conflicts: conflicts.length,
+			});
 			passCompleted = true;
 			this.hideProgressNotice();
 			this.updateStatus(outcome.status);
 			if (showProgress) {
-				new Notice(outcome.notice.message, outcome.notice.duration);
+				if (skippedErrors.length === 0 && conflicts.length === 0 && activityNotice) {
+					new Notice(activityNotice, 2500);
+				} else {
+					new Notice(outcome.notice.message, outcome.notice.duration);
+				}
+			} else if (!flushOnHide && this.settings.notifyOnSync && activityNotice) {
+				new Notice(activityNotice, 2500);
 			}
 		} finally {
 			this.hideProgressNotice();

@@ -1,12 +1,16 @@
 import {
 	type App,
+	type ButtonComponent,
 	Notice,
 	PluginSettingTab,
+	requireApiVersion,
+	SecretComponent,
 	Setting,
 	type SettingDefinitionItem,
 } from "obsidian";
 import { ImportConfigModal } from "./modals.ts";
 import type PlainSyncPlugin from "./main.ts";
+import { storeAccessToken } from "./tokenStorage.ts";
 import {
 	DEFAULT_POLL_INTERVAL_SECONDS,
 	MIN_POLL_INTERVAL_SECONDS,
@@ -16,6 +20,7 @@ import {
 export class PlainSyncSettingTab extends PluginSettingTab {
 	private readonly plugin: PlainSyncPlugin;
 	private statusSetting: Setting | null = null;
+	private pauseButton: ButtonComponent | null = null;
 
 	constructor(app: App, plugin: PlainSyncPlugin) {
 		super(app, plugin);
@@ -26,10 +31,14 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 		if (this.statusSetting && this.statusSetting.settingEl.isConnected) {
 			this.renderStatusDescription(this.statusSetting, status);
 		}
+		if (this.pauseButton) {
+			this.pauseButton.setButtonText(this.plugin.settings.paused ? "Resume" : "Pause");
+		}
 	}
 
 	hide(): void {
 		this.statusSetting = null;
+		this.pauseButton = null;
 		super.hide();
 	}
 
@@ -86,16 +95,7 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 						name: "Access token",
 						desc: "Device bearer token created on the server.",
 						render: (setting) => {
-							setting.addText((text) => {
-								text.inputEl.type = "password";
-								text
-									.setPlaceholder("Enter access token")
-									.setValue(this.plugin.settings.token)
-									.onChange(async (value) => {
-										this.plugin.settings.token = value.trim();
-										await this.plugin.saveSettings();
-									});
-							});
+							this.renderTokenControl(setting);
 						},
 					},
 				],
@@ -135,6 +135,14 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 								Number.isFinite(value) && value >= MIN_POLL_INTERVAL_SECONDS
 									? undefined
 									: `Must be at least ${MIN_POLL_INTERVAL_SECONDS} seconds.`,
+						},
+					},
+					{
+						name: "Sync activity notifications",
+						desc: "Show brief notifications when files are uploaded, downloaded, or deleted.",
+						control: {
+							type: "toggle",
+							key: "notifyOnSync",
 						},
 					},
 					{
@@ -197,6 +205,8 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 				return this.plugin.settings.ignorePatterns.join("\n");
 			case "pollIntervalSeconds":
 				return this.plugin.settings.pollIntervalSeconds;
+			case "notifyOnSync":
+				return this.plugin.settings.notifyOnSync;
 			case "debugLogging":
 				return this.plugin.settings.debugLogging;
 			default:
@@ -240,6 +250,12 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 						this.plugin.settings.pollIntervalSeconds = parsed;
 						await this.plugin.saveSettings();
 					}
+				}
+				break;
+			case "notifyOnSync":
+				if (typeof value === "boolean") {
+					this.plugin.settings.notifyOnSync = value;
+					await this.plugin.saveSettings();
 				}
 				break;
 			case "debugLogging":
@@ -295,19 +311,11 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 					}),
 			);
 
-		new Setting(containerEl)
-			.setName("Access token")
-			.setDesc("Device bearer token created on the server.")
-			.addText((text) => {
-				text.inputEl.type = "password";
-				text
-					.setPlaceholder("Enter access token")
-					.setValue(this.plugin.settings.token)
-					.onChange(async (value) => {
-						this.plugin.settings.token = value.trim();
-						await this.plugin.saveSettings();
-					});
-			});
+		this.renderTokenControl(
+			new Setting(containerEl)
+				.setName("Access token")
+				.setDesc("Device bearer token created on the server."),
+		);
 
 		new Setting(containerEl).setName("Synchronization").setHeading();
 
@@ -351,6 +359,17 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
+			.setName("Sync activity notifications")
+			.setDesc("Show brief notifications when files are uploaded, downloaded, or deleted.")
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.notifyOnSync)
+					.onChange(async (value) => {
+						await this.setControlValue("notifyOnSync", value);
+					}),
+			);
+
+		new Setting(containerEl)
 			.setName("Debug logging")
 			.setDesc("Write diagnostic sync messages to the developer console.")
 			.addToggle((toggle) =>
@@ -386,9 +405,51 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 			);
 	}
 
+	private renderTokenControl(setting: Setting): void {
+		const store = this.plugin.getKeychainStore();
+		if (
+			store &&
+			requireApiVersion("1.11.4") &&
+			typeof SecretComponent === "function" &&
+			typeof setting.addComponent === "function"
+		) {
+			setting.setDesc("Device bearer token stored in Obsidian keychain.");
+			setting.addComponent((el) =>
+				new SecretComponent(this.app, el)
+					.setValue(this.plugin.settings.tokenSecretId)
+					.onChange(async (value) => {
+						this.plugin.settings.tokenSecretId = (value ?? "").trim();
+						if (this.plugin.settings.tokenSecretId) {
+							this.plugin.settings.token = "";
+						}
+						await this.plugin.saveSettings();
+					}),
+			);
+			return;
+		}
+		setting.addText((text) => {
+			text.inputEl.type = "password";
+			text
+				.setPlaceholder("Enter access token")
+				.setValue(this.plugin.settings.token)
+				.onChange(async (value) => {
+					this.plugin.settings.token = value.trim();
+					await this.plugin.saveSettings();
+				});
+		});
+	}
+
 	private bindStatusSetting(setting: Setting): void {
 		this.statusSetting = setting;
 		this.renderStatusDescription(setting, this.plugin.syncEngine.getStatus());
+		setting.addButton((button) => {
+			this.pauseButton = button;
+			button
+				.setButtonText(this.plugin.settings.paused ? "Resume" : "Pause")
+				.onClick(() => {
+					void this.plugin.togglePause();
+				});
+		});
 		setting.addButton((button) =>
 			button
 				.setButtonText("Details")
@@ -429,13 +490,19 @@ export class PlainSyncSettingTab extends PluginSettingTab {
 			if (imported.localUrl) {
 				this.plugin.settings.localUrl = imported.localUrl;
 			}
-			this.plugin.settings.token = imported.token;
+			const storedInKeychain = storeAccessToken(
+				this.plugin.getKeychainStore(),
+				this.plugin.settings,
+				imported.token,
+				imported.vault,
+			);
 			await this.plugin.saveSettings({ deferInitialSync: true });
 			this.refreshTab();
+			const suffix = storedInKeychain ? " (saved in keychain)" : "";
 			new Notice(
 				this.plugin.syncEngine.isInitialSyncNeeded()
-					? "Connection configuration imported. Run sync when ready."
-					: "Connection configuration imported.",
+					? `Connection configuration imported${suffix}. Run sync when ready.`
+					: `Connection configuration imported${suffix}.`,
 			);
 		}).open();
 	}

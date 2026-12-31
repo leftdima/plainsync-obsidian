@@ -4,6 +4,8 @@ Sync your Obsidian vault directly with a self-hosted PlainSync folder server ove
 
 Unlike blob- or database-based sync tools, PlainSync keeps your vault as ordinary plain files on your server so scripts, editors, and backups can work directly on the folder.
 
+> **Server required:** PlainSync connects to your own self-hosted [PlainSync Server](https://github.com/leftdima/plainsync) (`ghcr.io/leftdima/plainsync:latest`, multi-arch `linux/amd64` + `linux/arm64`).
+
 ## Installation
 
 ### Via BRAT (recommended while in beta)
@@ -18,7 +20,9 @@ Unlike blob- or database-based sync tools, PlainSync keeps your vault as ordinar
 
 ## Quick setup
 
-1. On your PlainSync server, create a device token and import URI:
+> **Back up your vault first:** before your first sync (and especially before using **Match server**), make a full copy of your vault folder on disk or in a separate archive.
+
+1. Deploy the [PlainSync Server](https://github.com/leftdima/plainsync) pointing at your vault folder, then create a device token and import URI:
    ```bash
    docker compose exec -T plainsync /usr/local/bin/plainsync token new \
      --vault main \
@@ -50,7 +54,7 @@ If both **Local URL** (e.g. `http://192.168.1.10:8787`) and **Server URL** (e.g.
 
 - **Network access disclosure:** PlainSync sends HTTP/HTTPS requests **only** to the self-hosted PlainSync server URL(s) you configure (`Server URL` and optional `Local URL`). It does not contact any third-party servers, cloud services, or telemetry endpoints.
 - **No end-to-end encryption (no E2EE):** data is encrypted in transit when you connect over HTTPS (via reverse proxy or Cloudflare Tunnel), but files are stored as **plain, unencrypted files on your server's disk**. This is by design so local tools can access the vault directly. Host PlainSync only on hardware you own and trust (home server, Raspberry Pi, or NAS).
-- **Credentials:** your device bearer token is stored locally in the plugin's `data.json` inside your vault's plugin directory and is transmitted in the `Authorization: Bearer` header.
+- **Credentials:** on Obsidian 1.11.4+, your device bearer token is stored in Obsidian's built-in **Keychain (`SecretStorage`)** (existing tokens in `data.json` are migrated automatically); on older Obsidian versions it falls back to `data.json` inside your vault's plugin directory. It is transmitted only in the `Authorization: Bearer` header to your configured server URL(s).
 
 ## Important notes
 
@@ -76,6 +80,7 @@ Create a Cloudflare **WAF Custom Rule** for your sync hostname:
 ## Commands
 
 - **PlainSync: Show sync status** — open the sync status, conflicts, and active URL modal (also available via the ribbon icon and settings header on mobile).
+- **PlainSync: Pause or resume sync** — temporarily pause automatic syncing (e.g. during large folder reorganizations) without losing tracked changes.
 - **PlainSync: Sync now** — run an incremental sync immediately.
 - **PlainSync: Full rescan** — re-hash all local files and reconcile against the full server index.
 

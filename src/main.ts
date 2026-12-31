@@ -1,8 +1,13 @@
-import { Plugin, requestUrl } from "obsidian";
+import { Notice, Plugin, requestUrl, requireApiVersion } from "obsidian";
 import { PlainSyncClient } from "./client.ts";
 import { StatusDetailModal } from "./modals.ts";
 import { PlainSyncSettingTab } from "./settings.ts";
 import { SyncEngine, type UpdateSettingsOptions } from "./syncEngine.ts";
+import {
+	getSecretStore,
+	migrateLegacyToken,
+	resolveAccessToken,
+} from "./tokenStorage.ts";
 import {
 	DEFAULT_SETTINGS,
 	type PlainSyncSettings,
@@ -24,11 +29,16 @@ export default class PlainSyncPlugin extends Plugin {
 		await this.loadSettings();
 		if (this.isUnloaded) return;
 
+		if (migrateLegacyToken(this.getKeychainStore(), this.settings, this.app.vault.getName())) {
+			await this.saveData(this.settings);
+			if (this.isUnloaded) return;
+		}
+
 		this.client = new PlainSyncClient(
 			{
 				serverUrl: this.settings.serverUrl,
 				localUrl: this.settings.localUrl,
-				token: this.settings.token,
+				token: this.getEffectiveToken(),
 			},
 			(req) => requestUrl(req),
 		);
@@ -68,6 +78,14 @@ export default class PlainSyncPlugin extends Plugin {
 			name: "Sync now",
 			callback: () => {
 				void this.syncEngine.triggerSync({ manual: true });
+			},
+		});
+
+		this.addCommand({
+			id: "toggle-pause",
+			name: "Pause or resume sync",
+			callback: () => {
+				void this.togglePause();
 			},
 		});
 
@@ -124,10 +142,32 @@ export default class PlainSyncPlugin extends Plugin {
 		});
 	}
 
+	getKeychainStore() {
+		return requireApiVersion("1.11.4") ? getSecretStore(this.app) : null;
+	}
+
+	getEffectiveToken(): string {
+		return resolveAccessToken(this.getKeychainStore(), this.settings);
+	}
+
+	async togglePause(): Promise<void> {
+		this.settings.paused = !this.settings.paused;
+		await this.saveSettings();
+		new Notice(this.settings.paused ? "PlainSync paused." : "PlainSync resumed.");
+	}
+
 	openStatusModal(): void {
-		new StatusDetailModal(this.app, this.syncEngine.getStatus(), () => {
-			void this.syncEngine.triggerSync({ manual: true });
-		}).open();
+		new StatusDetailModal(
+			this.app,
+			this.syncEngine.getStatus(),
+			this.settings.paused,
+			() => {
+				void this.togglePause();
+			},
+			() => {
+				void this.syncEngine.triggerSync({ manual: true });
+			},
+		).open();
 	}
 
 	onunload(): void {
@@ -154,13 +194,17 @@ export default class PlainSyncPlugin extends Plugin {
 	async saveSettings(opts?: UpdateSettingsOptions): Promise<void> {
 		await this.saveData(this.settings);
 		if (this.syncEngine) {
-			this.syncEngine.updateSettings(this.settings, opts);
+			this.syncEngine.updateSettings(this.settings, {
+				...opts,
+				effectiveToken: this.getEffectiveToken(),
+			});
 		}
 	}
 
 	private handleStatusChange(status: SyncStatusInfo): void {
 		const statusClasses = [
 			"plainsync-status-syncing",
+			"plainsync-status-paused",
 			"plainsync-status-offline",
 			"plainsync-status-conflicts",
 			"plainsync-status-error",

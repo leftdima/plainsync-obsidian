@@ -184,6 +184,7 @@ export interface SyncLifecycleOptions {
 	pollIntervalSeconds: number;
 	initialHidden?: boolean;
 	initialOnline?: boolean;
+	initialManualPaused?: boolean;
 	waitTimeoutSecs?: number;
 	resumeDebounceMs?: number;
 	unsupportedRetryMs?: number;
@@ -206,6 +207,7 @@ export class SyncLifecycleController {
 	private pollIntervalSeconds: number;
 	private hidden: boolean;
 	private online: boolean;
+	private manualPaused: boolean;
 	private disposed = false;
 
 	private waitGeneration = 0;
@@ -226,6 +228,7 @@ export class SyncLifecycleController {
 		);
 		this.hidden = opts.initialHidden ?? false;
 		this.online = opts.initialOnline ?? true;
+		this.manualPaused = opts.initialManualPaused ?? false;
 		this.waitTimeoutSecs = opts.waitTimeoutSecs ?? DEFAULT_WAIT_TIMEOUT_SECS;
 		this.resumeDebounceMs = opts.resumeDebounceMs ?? RESUME_DEBOUNCE_MS;
 		this.unsupportedRetryMs = opts.unsupportedRetryMs ?? WAIT_UNSUPPORTED_RETRY_MS;
@@ -233,7 +236,33 @@ export class SyncLifecycleController {
 	}
 
 	isPaused(): boolean {
-		return this.disposed || this.hidden || !this.online;
+		return this.disposed || this.hidden || !this.online || this.manualPaused;
+	}
+
+	isHidden(): boolean {
+		return this.hidden;
+	}
+
+	isOffline(): boolean {
+		return !this.online;
+	}
+
+	isManualPaused(): boolean {
+		return this.manualPaused;
+	}
+
+	setManualPaused(paused: boolean): void {
+		if (this.disposed || this.manualPaused === paused) {
+			return;
+		}
+		this.manualPaused = paused;
+		if (paused) {
+			this.pauseActivity();
+			return;
+		}
+		if (!this.hidden && this.online) {
+			this.scheduleResumeSync(false, false);
+		}
 	}
 
 	getWaitGeneration(): number {
@@ -261,7 +290,7 @@ export class SyncLifecycleController {
 		}
 		const wasHidden = this.hidden;
 		this.hidden = false;
-		if (wasHidden && this.online) {
+		if (wasHidden && this.online && !this.manualPaused) {
 			this.scheduleResumeSync(true, false);
 		}
 	}
@@ -278,7 +307,7 @@ export class SyncLifecycleController {
 		}
 		const wasOffline = !this.online;
 		this.online = true;
-		if (wasOffline && !this.hidden) {
+		if (wasOffline && !this.hidden && !this.manualPaused) {
 			this.scheduleResumeSync(true, true);
 		}
 	}
@@ -512,6 +541,35 @@ export class DirtyPathTracker {
 			this.needsFullScan = true;
 		}
 	}
+}
+
+export interface SyncActivityCounts {
+	pushed: number;
+	pulled: number;
+	deletedLocal: number;
+	deletedRemote: number;
+	conflicts: number;
+}
+
+export function formatSyncActivityNotice(counts: SyncActivityCounts): string | null {
+	const parts: string[] = [];
+	if (counts.pushed > 0) {
+		parts.push(`↑${counts.pushed}`);
+	}
+	if (counts.pulled > 0) {
+		parts.push(`↓${counts.pulled}`);
+	}
+	const deleted = counts.deletedLocal + counts.deletedRemote;
+	if (deleted > 0) {
+		parts.push(`−${deleted}`);
+	}
+	if (counts.conflicts > 0) {
+		parts.push(`!${counts.conflicts}`);
+	}
+	if (parts.length === 0) {
+		return null;
+	}
+	return `PlainSync: synced (${parts.join(", ")})`;
 }
 
 export interface SyncOutcomeInput {

@@ -9,6 +9,10 @@
 	color: var(--text-accent);
 }
 
+.plainsync-status-paused {
+	color: var(--text-muted);
+}
+
 .plainsync-status-offline {
 	color: var(--text-muted);
 }

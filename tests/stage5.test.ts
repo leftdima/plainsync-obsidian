@@ -11,6 +11,7 @@ import {
 	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	formatSyncActivityNotice,
 	resolveSyncOutcome,
 	runAdaptiveTransfers,
 	runWithSilentRetry,
@@ -823,5 +824,100 @@ void describe("resolveSyncOutcome conflict retention across empty runs", () => {
 		assert.equal(pass4.status.summary, "Idle");
 		assert.deepEqual(pass4.status.conflicts, []);
 		assert.equal(pass4.notice.message, "Synced cleanly.");
+	});
+});
+
+void describe("SyncLifecycleController manual pause and resume", () => {
+	void it("stops /wait and suppresses hidden/online resume triggers while manually paused", async () => {
+		const clock = makeFakeClock();
+		const waitQueue: Deferred<WaitChangesResult>[] = [];
+		const syncEvents: LifecycleTriggerOptions[] = [];
+
+		const ctrl = new SyncLifecycleController(
+			{
+				canRun: () => true,
+				getLastSeq: () => 5,
+				waitChanges: () => {
+					const d = deferred<WaitChangesResult>();
+					waitQueue.push(d);
+					return d.promise;
+				},
+				triggerSync: (opts) => {
+					syncEvents.push(opts);
+				},
+			},
+			{
+				pollIntervalSeconds: 5,
+				resumeDebounceMs: 800,
+				timers: clock.timers,
+			},
+		);
+
+		ctrl.start();
+		assert.equal(waitQueue.length, 1);
+
+		ctrl.setManualPaused(true);
+		assert.equal(ctrl.isPaused(), true);
+		assert.equal(ctrl.isManualPaused(), true);
+
+		// Stale /wait resolving after manual pause is ignored.
+		waitQueue.shift()?.resolve({
+			kind: "changes",
+			response: { entries: [], next_seq: 6, has_more: false },
+		});
+		await flushMicrotasks();
+		assert.equal(syncEvents.length, 0);
+
+		// Foreground/online transitions while manually paused do not trigger sync.
+		ctrl.setHidden(true);
+		ctrl.setHidden(false);
+		ctrl.setOnline(false);
+		ctrl.setOnline(true);
+		clock.advance(5000);
+		assert.equal(syncEvents.length, 0);
+
+		// Resuming schedules a sync and allows /wait again.
+		ctrl.setManualPaused(false);
+		assert.equal(ctrl.isManualPaused(), false);
+		assert.equal(ctrl.isPaused(), false);
+		clock.advance(800);
+		assert.equal(syncEvents.length, 1);
+
+		ctrl.dispose();
+	});
+});
+
+void describe("formatSyncActivityNotice", () => {
+	void it("returns null for empty runs and concise directional counts for real transfers", () => {
+		assert.equal(
+			formatSyncActivityNotice({
+				pushed: 0,
+				pulled: 0,
+				deletedLocal: 0,
+				deletedRemote: 0,
+				conflicts: 0,
+			}),
+			null,
+		);
+		assert.equal(
+			formatSyncActivityNotice({
+				pushed: 1,
+				pulled: 0,
+				deletedLocal: 0,
+				deletedRemote: 0,
+				conflicts: 0,
+			}),
+			"PlainSync: synced (↑1)",
+		);
+		assert.equal(
+			formatSyncActivityNotice({
+				pushed: 2,
+				pulled: 3,
+				deletedLocal: 1,
+				deletedRemote: 1,
+				conflicts: 1,
+			}),
+			"PlainSync: synced (↑2, ↓3, −2, !1)",
+		);
 	});
 });

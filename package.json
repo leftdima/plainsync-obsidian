@@ -1,23 +1,23 @@
 {
-	"name": "plainsync",
-	"version": "0.1.0",
-	"type": "module",
-	"description": "Sync your vault directly with a self-hosted PlainSync folder server over HTTP.",
-	"main": "main.js",
-	"scripts": {
-		"dev": "node esbuild.config.mjs",
-		"build": "node esbuild.config.mjs production",
-		"typecheck": "tsc --noEmit",
-		"lint": "eslint .",
-		"test": "node --test tests/*.test.ts"
-	},
-	"devDependencies": {
-		"@types/node": "^22.15.0",
-		"esbuild": "^0.28.2",
-		"eslint": "^9.39.5",
-		"eslint-plugin-obsidianmd": "^0.6.0",
-		"obsidian": "^1.16.0",
-		"typescript": "^5.9.3",
-		"typescript-eslint": "^8.79.0"
-	}
+  "name": "plainsync",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Sync your vault directly with a self-hosted PlainSync folder server over HTTP/HTTPS.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "node esbuild.config.mjs production",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-obsidianmd": "^0.6.0",
+    "obsidian": "^1.16.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.79.0"
+  }
 }
