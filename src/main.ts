@@ -131,6 +131,11 @@ export default class PlainSyncPlugin extends Plugin {
 					this.syncEngine.handleVaultEvent(file, oldPath),
 				),
 			);
+			this.registerEvent(
+				this.app.workspace.on("editor-change", () =>
+					this.syncEngine.handleEditorActivity(),
+				),
+			);
 
 			void this.syncEngine.init().then(() => {
 				if (!this.isUnloaded) {

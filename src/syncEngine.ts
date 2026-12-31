@@ -25,6 +25,7 @@ import {
 	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	computeLocalDebounceMs,
 	formatSyncActivityNotice,
 	resolveSyncOutcome,
 	runAdaptiveTransfers,
@@ -34,6 +35,7 @@ import {
 import { createEmptySyncState } from "./syncState.ts";
 import {
 	LOCAL_DEBOUNCE_MS,
+	TYPING_IDLE_DEBOUNCE_MS,
 	type BaseEntry,
 	type InitialSyncMode,
 	type LocalFileEntry,
@@ -86,6 +88,7 @@ export class SyncEngine {
 	private hardBlockedReason: string | null = null;
 
 	private debounceTimer: number | null = null;
+	private lastEditorActivityAt = 0;
 	private activeModal: Modal | null = null;
 	private progressNotice: Notice | null = null;
 	private activityToastEl: HTMLDivElement | null = null;
@@ -326,6 +329,7 @@ export class SyncEngine {
 			return;
 		}
 		if (hidden) {
+			this.lastEditorActivityAt = 0;
 			const hasPendingLocalChanges =
 				this.debounceTimer !== null || this.dirtyTracker.getDirtyPaths().size > 0;
 			if (this.debounceTimer !== null) {
@@ -379,6 +383,16 @@ export class SyncEngine {
 		this.lifecycle.setOnline(online);
 	}
 
+	handleEditorActivity(): void {
+		if (this.unloaded || !this.client.hasCredentials()) {
+			return;
+		}
+		this.lastEditorActivityAt = Date.now();
+		if (this.debounceTimer !== null) {
+			this.scheduleDebouncedSync(TYPING_IDLE_DEBOUNCE_MS);
+		}
+	}
+
 	handleVaultEvent(file: TAbstractFile, oldPath?: string): void {
 		if (this.unloaded || !this.client.hasCredentials()) {
 			return;
@@ -420,10 +434,11 @@ export class SyncEngine {
 		if (!relevant) {
 			return;
 		}
-		this.scheduleDebouncedSync();
+		const delayMs = computeLocalDebounceMs(Date.now(), this.lastEditorActivityAt);
+		this.scheduleDebouncedSync(delayMs);
 	}
 
-	scheduleDebouncedSync(): void {
+	scheduleDebouncedSync(delayMs = LOCAL_DEBOUNCE_MS): void {
 		if (
 			this.unloaded ||
 			this.awaitingUserAction ||
@@ -445,7 +460,7 @@ export class SyncEngine {
 			) {
 				void this.triggerSync({ manual: false });
 			}
-		}, LOCAL_DEBOUNCE_MS);
+		}, delayMs);
 	}
 
 	async triggerSync(opts: TriggerSyncOptions = {}): Promise<void> {
@@ -752,8 +767,8 @@ export class SyncEngine {
 				isInitialSync ||
 				manual ||
 				fullRescan ||
-				afterResume ||
-				this.recoveredFromCorruption;
+				this.recoveredFromCorruption ||
+				(afterResume && this.dirtyTracker.shouldFullScanOnResume(Date.now()));
 			dirtySnapshot = this.dirtyTracker.consumeForPass(forceFull);
 			usedFullScan =
 				dirtySnapshot.fullScan ||
@@ -1207,6 +1222,9 @@ export class SyncEngine {
 				conflicts: conflicts.length,
 			});
 			passCompleted = true;
+			if (usedFullScan) {
+				this.dirtyTracker.markFullScanCompleted(Date.now());
+			}
 			this.hideProgressNotice();
 			this.updateStatus(outcome.status);
 			if (showProgress) {

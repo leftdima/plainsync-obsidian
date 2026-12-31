@@ -11,6 +11,7 @@ import {
 	DirtyPathTracker,
 	SyncLifecycleController,
 	checkUploadSizeLimit,
+	computeLocalDebounceMs,
 	formatSyncActivityNotice,
 	resolveSyncOutcome,
 	runAdaptiveTransfers,
@@ -919,5 +920,40 @@ void describe("formatSyncActivityNotice", () => {
 			}),
 			"PlainSync ↑2 ↓3 −2 !1",
 		);
+	});
+});
+
+void describe("typing-idle debounce and fast resume full-scan cadence", () => {
+	void it("waits for typing idle remainder during active typing and uses base delay otherwise", () => {
+		// No recent typing -> standard 1000ms debounce.
+		assert.equal(computeLocalDebounceMs(10_000, 0), 1000);
+		assert.equal(computeLocalDebounceMs(10_000, 5_000), 1000);
+
+		// Typed 500ms ago -> waits remaining 2000ms of 2500ms typing idle window.
+		assert.equal(computeLocalDebounceMs(10_000, 9_500), 2000);
+
+		// Typed 2200ms ago (Obsidian autosave fired right after pause) -> clamps to 500ms floor.
+		assert.equal(computeLocalDebounceMs(10_000, 7_800), 500);
+	});
+
+	void it("skips full scan on quick resume and runs full scan again after interval or folder event", () => {
+		const tracker = new DirtyPathTracker();
+		assert.equal(tracker.shouldFullScanOnResume(1_000, 600_000), true);
+
+		// Complete initial full scan at t=1_000.
+		tracker.consumeForPass(true);
+		tracker.markFullScanCompleted(1_000);
+
+		// Quick app switch 2 minutes later -> targeted resume (no full scan).
+		assert.equal(tracker.shouldFullScanOnResume(121_000, 600_000), false);
+
+		// Resume after 10 minutes -> periodic full scan.
+		assert.equal(tracker.shouldFullScanOnResume(601_000, 600_000), true);
+
+		// Folder event forces full scan immediately even within the interval.
+		tracker.markFullScanCompleted(601_000);
+		assert.equal(tracker.shouldFullScanOnResume(605_000, 600_000), false);
+		tracker.recordFolderEvent();
+		assert.equal(tracker.shouldFullScanOnResume(605_000, 600_000), true);
 	});
 });

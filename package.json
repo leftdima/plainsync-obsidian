@@ -1,6 +1,6 @@
 {
   "name": "plainsync",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "Sync your vault directly with a self-hosted PlainSync folder server over HTTP/HTTPS.",
   "main": "main.js",

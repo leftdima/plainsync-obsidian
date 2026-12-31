@@ -2,11 +2,14 @@ import { isTransientNetworkError, type WaitChangesResult } from "./client.ts";
 import {
 	DEFAULT_WAIT_TIMEOUT_SECS,
 	DESKTOP_TRANSFER_CONCURRENCY,
+	LOCAL_DEBOUNCE_MS,
 	MIN_POLL_INTERVAL_SECONDS,
 	MOBILE_TRANSFER_CONCURRENCY,
+	PERIODIC_FULL_SCAN_INTERVAL_MS,
 	RESUME_DEBOUNCE_MS,
 	SILENT_RETRY_DELAYS_MS,
 	SMALL_FILE_THRESHOLD_BYTES,
+	TYPING_IDLE_DEBOUNCE_MS,
 	WAIT_ERROR_FALLBACK_MS,
 	WAIT_UNSUPPORTED_RETRY_MS,
 	type PrefetchedChanges,
@@ -493,6 +496,29 @@ export interface DirtyScanSnapshot {
 	dirtyPaths: Set<string>;
 }
 
+export const MIN_TYPING_REMAINDER_MS = 500;
+
+/**
+ * Computes the debounce delay for a local vault modification.
+ * When the user was recently typing (`editor-change`), waits until `typingIdleMs`
+ * have elapsed since the last keystroke instead of syncing mid-sentence.
+ */
+export function computeLocalDebounceMs(
+	nowMs: number,
+	lastEditorActivityAt: number,
+	baseDelayMs = LOCAL_DEBOUNCE_MS,
+	typingIdleMs = TYPING_IDLE_DEBOUNCE_MS,
+): number {
+	if (lastEditorActivityAt <= 0 || nowMs < lastEditorActivityAt) {
+		return baseDelayMs;
+	}
+	const elapsed = nowMs - lastEditorActivityAt;
+	if (elapsed >= typingIdleMs) {
+		return baseDelayMs;
+	}
+	return Math.max(MIN_TYPING_REMAINDER_MS, typingIdleMs - elapsed);
+}
+
 /**
  * Tracks locally modified file paths between sync runs and falls back to full scan
  * on startup, folder events, settings changes, or after errors/aborts.
@@ -500,6 +526,7 @@ export interface DirtyScanSnapshot {
 export class DirtyPathTracker {
 	private dirtyPaths = new Set<string>();
 	private needsFullScan = true;
+	private lastFullScanAt = 0;
 
 	recordFilePath(nfcPath: string): void {
 		if (nfcPath) {
@@ -513,6 +540,20 @@ export class DirtyPathTracker {
 
 	markFullScanNeeded(): void {
 		this.needsFullScan = true;
+	}
+
+	markFullScanCompleted(nowMs: number): void {
+		this.lastFullScanAt = nowMs;
+	}
+
+	shouldFullScanOnResume(
+		nowMs: number,
+		intervalMs = PERIODIC_FULL_SCAN_INTERVAL_MS,
+	): boolean {
+		if (this.needsFullScan || this.lastFullScanAt <= 0) {
+			return true;
+		}
+		return nowMs - this.lastFullScanAt >= intervalMs;
 	}
 
 	needsFullScanNext(): boolean {
